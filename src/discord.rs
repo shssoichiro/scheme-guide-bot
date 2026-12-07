@@ -1,3 +1,5 @@
+mod attachment;
+mod submission;
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +22,10 @@ use serenity::async_trait;
 use crate::{
     catalog::{Team, autocomplete, find_team},
     league::{AssignOutcome, League, UnassignOutcome},
+};
+pub(crate) use submission::scheme_command;
+use submission::{
+    SubmitContext, execute_submit, permits_submit, submit_action, submit_choices, submit_options,
 };
 
 #[derive(Clone, Copy)]
@@ -361,11 +367,80 @@ impl StaffReply {
 pub(crate) struct Handler {
     ids: DiscordIds,
     league: Arc<Mutex<League>>,
+    cdn: reqwest::Client,
+    uploads: tokio::sync::Semaphore,
 }
 
 impl Handler {
-    pub(crate) fn new(ids: DiscordIds, league: Arc<Mutex<League>>) -> Self {
-        Self { ids, league }
+    pub(crate) fn new(ids: DiscordIds, league: Arc<Mutex<League>>) -> anyhow::Result<Self> {
+        let cdn = attachment::cdn_client_builder()
+            .build()
+            .map_err(|_| anyhow!("cannot initialize image download client"))?;
+        Ok(Self {
+            ids,
+            league,
+            cdn,
+            uploads: tokio::sync::Semaphore::new(2),
+        })
+    }
+
+    async fn submit(
+        &self,
+        http: &Http,
+        interaction: &CommandInteraction,
+        context: SubmitContext,
+    ) -> serenity::Result<()> {
+        let action = submit_action(&interaction.data);
+        let immediate = if !permits_submit(&self.ids, context) {
+            Some("Submit Scheme Cards in the configured bot channel.")
+        } else if action.is_none() {
+            Some("Choose a Team and one screenshot to submit.")
+        } else {
+            None
+        };
+        if let Some(message) = immediate {
+            return interaction
+                .create_response(
+                    http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content(message)
+                            .ephemeral(true)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    ),
+                )
+                .await;
+        }
+        let Some(action) = action else {
+            return Ok(());
+        };
+        interaction.defer_ephemeral(http).await?;
+        let reply = execute_submit(
+            &self.ids,
+            context,
+            action,
+            interaction.id.get(),
+            Arc::clone(&self.league),
+            &self.uploads,
+            |target| attachment::load_image(&self.cdn, target),
+        )
+        .await;
+        let message = match &reply {
+            Ok(reply) => reply.message(),
+            Err(_) => {
+                tracing::error!("Scheme Submission database operation failed");
+                "Couldn't save the Scheme Card. Please try uploading again."
+            }
+        };
+        interaction
+            .edit_response(
+                http,
+                EditInteractionResponse::new()
+                    .content(message)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn command(
@@ -437,9 +512,14 @@ impl EventHandler for Handler {
             Interaction::Autocomplete(interaction) => (interaction, true),
             _ => return,
         };
-        if interaction.data.name != "league" {
+        if interaction.data.name != "league" && interaction.data.name != "scheme" {
             return;
         }
+        let submit = SubmitContext {
+            guild_id: interaction.guild_id,
+            channel_id: interaction.channel_id,
+            member_id: interaction.member.as_ref().map(|member| member.user.id),
+        };
         let staff = StaffContext {
             guild_id: interaction.guild_id,
             channel_id: interaction.channel_id,
@@ -451,7 +531,8 @@ impl EventHandler for Handler {
         let http = ctx.http.as_ref();
         let result = if is_autocomplete {
             let mut response = CreateAutocompleteResponse::new();
-            if assignment_options(&interaction.data).is_some()
+            if interaction.data.name == "league"
+                && assignment_options(&interaction.data).is_some()
                 && let Some(option) = interaction.data.autocomplete()
                 && option.name == "team"
                 && option.kind == CommandOptionType::String
@@ -460,11 +541,23 @@ impl EventHandler for Handler {
                     response = response.add_string_choice(team.name, team.key);
                 }
             }
+            if interaction.data.name == "scheme"
+                && submit_options(&interaction.data).is_some()
+                && let Some(option) = interaction.data.autocomplete()
+                && option.name == "team"
+                && option.kind == CommandOptionType::String
+            {
+                for team in submit_choices(&self.ids, submit, option.value) {
+                    response = response.add_string_choice(team.name, team.key);
+                }
+            }
             interaction
                 .create_response(http, CreateInteractionResponse::Autocomplete(response))
                 .await
-        } else {
+        } else if interaction.data.name == "league" {
             self.command(http, &interaction, staff).await
+        } else {
+            self.submit(http, &interaction, submit).await
         };
         if result.is_err() {
             tracing::warn!(is_autocomplete, "couldn't respond to a League interaction");

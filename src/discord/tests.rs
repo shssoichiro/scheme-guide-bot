@@ -1,3 +1,4 @@
+use super::submission::*;
 use super::*;
 use crate::league::test_support::assignment_rows;
 use serde_json::json;
@@ -289,5 +290,272 @@ fn guild_command_exposes_only_assignment_operations() -> anyhow::Result<()> {
     assert_eq!(member["name"], "member");
     assert_eq!(member["type"], 6);
     assert_eq!(member["required"], true);
+    Ok(())
+}
+
+fn submit_data() -> CommandData {
+    serde_json::from_value(json!({
+        "id": "1", "name": "scheme", "type": 1,
+        "options": [{"name": "submit", "type": 1, "options": [
+            {"name": "team", "type": 3, "value": "oregon"},
+            {"name": "screenshot", "type": 11, "value": "42"}
+        ]}],
+        "resolved": {"attachments": {"42": {
+            "id": "42", "filename": "image.png", "size": 2,
+            "url": "https://cdn.discordapp.com/a?sig=123", "proxy_url": "https://media.discordapp.net/a"
+        }}}
+    })).expect("command fixture")
+}
+
+#[test]
+fn scheme_submit_requires_a_team_and_one_resolved_attachment() -> anyhow::Result<()> {
+    let command = serde_json::to_value(scheme_command())?;
+    assert_eq!(command["name"], "scheme");
+    assert_eq!(command["options"][0]["name"], "submit");
+    let team = &command["options"][0]["options"][0];
+    assert_eq!(team["name"], "team");
+    assert_eq!(team["type"], 3);
+    assert_eq!(team["required"], true);
+    assert_eq!(team["autocomplete"], true);
+    let image = &command["options"][0]["options"][1];
+    assert_eq!(image["name"], "screenshot");
+    assert_eq!(image["type"], 11);
+    assert_eq!(image["required"], true);
+    let data = submit_data();
+    assert!(submit_action(&data).is_some());
+    let mut bad = data.clone();
+    bad.resolved.attachments.clear();
+    assert!(submit_action(&bad).is_none());
+    let mut bad = data.clone();
+    let mut extra = bad
+        .resolved
+        .attachments
+        .values()
+        .next()
+        .expect("attachment")
+        .clone();
+    extra.id = serenity::all::AttachmentId::new(43);
+    bad.resolved.attachments.insert(extra.id, extra);
+    assert!(submit_action(&bad).is_none());
+    let mut bad = data.clone();
+    if let CommandDataOptionValue::SubCommand(ref mut options) = bad.options[0].value {
+        options.pop();
+    }
+    assert!(submit_action(&bad).is_none());
+    let mut bad = data.clone();
+    if let CommandDataOptionValue::SubCommand(ref mut options) = bad.options[0].value {
+        options.push(options[0].clone());
+    }
+    assert!(submit_action(&bad).is_none());
+    let mut bad = data;
+    if let CommandDataOptionValue::SubCommand(ref mut options) = bad.options[0].value {
+        options[1].value = CommandDataOptionValue::String("https://example.com".into());
+    }
+    assert!(submit_action(&bad).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn submit_preflight_rejects_invalid_context_team_or_assignee_before_loading()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    league.assign(find_team("oregon").expect("Oregon"), 201)?;
+    let league = Arc::new(Mutex::new(league));
+    let ids = ids();
+    let ctx = SubmitContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.bot_channel_id,
+        member_id: Some(UserId::new(201)),
+    };
+    let data = submit_data();
+    let action = submit_action(&data).expect("valid action");
+    let slots = tokio::sync::Semaphore::new(2);
+    let no_load = |_| async { panic!("must not load") };
+    for denied in [
+        SubmitContext {
+            guild_id: None,
+            ..ctx
+        },
+        SubmitContext {
+            guild_id: Some(GuildId::new(101)),
+            ..ctx
+        },
+        SubmitContext {
+            channel_id: ids.office_channel_id,
+            ..ctx
+        },
+        SubmitContext {
+            channel_id: ChannelId::new(111),
+            ..ctx
+        },
+        SubmitContext {
+            member_id: None,
+            ..ctx
+        },
+    ] {
+        assert_eq!(
+            execute_submit(
+                &ids,
+                denied,
+                action,
+                301,
+                Arc::clone(&league),
+                &slots,
+                no_load
+            )
+            .await?,
+            SubmitReply::Denied
+        );
+        assert!(submit_choices(&ids, denied, "oregon").is_empty());
+    }
+    assert_eq!(submit_choices(&ids, ctx, "").len(), 25);
+    let mut bad_data = submit_data();
+    bad_data
+        .resolved
+        .attachments
+        .values_mut()
+        .next()
+        .expect("attachment")
+        .size = 0;
+    assert_eq!(
+        execute_submit(
+            &ids,
+            ctx,
+            submit_action(&bad_data).expect("action"),
+            301,
+            Arc::clone(&league),
+            &slots,
+            no_load
+        )
+        .await?,
+        SubmitReply::InvalidAttachment
+    );
+    assert_eq!(
+        execute_submit(
+            &ids,
+            SubmitContext {
+                member_id: Some(UserId::new(202)),
+                ..ctx
+            },
+            action,
+            301,
+            Arc::clone(&league),
+            &slots,
+            no_load
+        )
+        .await?,
+        SubmitReply::NotAssignee
+    );
+    assert_eq!(
+        execute_submit(
+            &ids,
+            ctx,
+            SubmitAction {
+                team_key: "not-a-team",
+                ..action
+            },
+            301,
+            Arc::clone(&league),
+            &slots,
+            no_load
+        )
+        .await?,
+        SubmitReply::UnknownTeam
+    );
+    let _held = slots.acquire_many(2).await?;
+    assert_eq!(
+        execute_submit(&ids, ctx, action, 301, Arc::clone(&league), &slots, no_load).await?,
+        SubmitReply::Busy
+    );
+    assert!(crate::league::test_support::submission_rows(&path)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn submit_commits_only_after_media_and_assignment_checks() -> anyhow::Result<()> {
+    use super::attachment::MediaError;
+    use crate::league::{ImageFormat, SubmissionImage};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut store = League::open(&path, 100)?;
+    store.assign(find_team("oregon").expect("Oregon"), 201)?;
+    let store = Arc::new(Mutex::new(store));
+    let ids = ids();
+    let ctx = SubmitContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.bot_channel_id,
+        member_id: Some(UserId::new(201)),
+    };
+    let data = submit_data();
+    let action = submit_action(&data).expect("valid action");
+    let slots = tokio::sync::Semaphore::new(2);
+    let success = |_| async {
+        Ok(SubmissionImage {
+            format: ImageFormat::Png,
+            bytes: vec![1],
+        })
+    };
+    assert_eq!(
+        execute_submit(&ids, ctx, action, 301, Arc::clone(&store), &slots, success).await?,
+        SubmitReply::Accepted
+    );
+    let before = crate::league::test_support::submission_rows(&path)?;
+    for (error, expected) in [
+        (MediaError::Invalid, SubmitReply::InvalidAttachment),
+        (MediaError::Unavailable, SubmitReply::DownloadFailed),
+    ] {
+        assert_eq!(
+            execute_submit(
+                &ids,
+                ctx,
+                action,
+                302,
+                Arc::clone(&store),
+                &slots,
+                |_| async { Err(error) }
+            )
+            .await?,
+            expected
+        );
+    }
+    assert_eq!(crate::league::test_support::submission_rows(&path)?, before);
+    assert_eq!(
+        execute_submit(
+            &ids,
+            ctx,
+            action,
+            301,
+            Arc::clone(&store),
+            &slots,
+            |_| async { panic!("replay loads") }
+        )
+        .await?,
+        SubmitReply::Replay
+    );
+    let mut other = League::open(&path, 100)?;
+    assert_eq!(
+        execute_submit(
+            &ids,
+            ctx,
+            action,
+            303,
+            Arc::clone(&store),
+            &slots,
+            |_| async {
+                let team = find_team("oregon").expect("Oregon");
+                other.unassign(team).expect("unassign");
+                other.assign(team, 201).expect("reassign");
+                Ok(SubmissionImage {
+                    format: ImageFormat::Png,
+                    bytes: vec![1],
+                })
+            }
+        )
+        .await?,
+        SubmitReply::AssignmentChanged
+    );
+    assert!(!store.lock().expect("lock").has_upload(303)?);
     Ok(())
 }

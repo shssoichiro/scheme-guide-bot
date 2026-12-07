@@ -15,6 +15,24 @@ pub(crate) struct League {
     connection: Connection,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
+pub(crate) struct SubmissionImage {
+    pub format: ImageFormat,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UploadOutcome {
+    Accepted,
+    Replay,
+    AssignmentChanged,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AssignOutcome {
     Assigned,
@@ -32,6 +50,7 @@ impl League {
     pub(crate) fn open(path: &Path, guild_id: u64) -> anyhow::Result<Self> {
         let mut connection = Connection::open(path).context("open League database")?;
         connection.busy_timeout(Duration::from_secs(5))?;
+        connection.pragma_update(None, "foreign_keys", true)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 =
             transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -50,9 +69,8 @@ impl League {
                     "INSERT INTO league_settings (id, guild_id) VALUES (1, ?1)",
                     [&guild_id],
                 )?;
-                transaction.pragma_update(None, "user_version", 1)?;
             }
-            1 => {
+            1 | 2 => {
                 let bound_guild: String = transaction
                     .query_row(
                         "SELECT guild_id FROM league_settings WHERE id = 1",
@@ -70,6 +88,12 @@ impl League {
             }
             _ => anyhow::bail!("unsupported League database schema version {version}"),
         }
+        if version < 2 {
+            transaction.execute_batch(include_str!("../migrations/0002_scheme_submissions.sql"))?;
+            transaction.pragma_update(None, "user_version", 2)?;
+        }
+        transaction.prepare("SELECT approval_threshold FROM league_settings")?;
+        transaction.prepare("SELECT submission_id, assignment_id, upload_interaction_id, submitted_at, approval_threshold, status, decision_at, image_format, image_bytes FROM scheme_submissions")?;
         transaction.commit()?;
         Ok(Self { connection })
     }
@@ -107,15 +131,79 @@ impl League {
     }
 
     pub(crate) fn unassign(&mut self, team: &Team) -> rusqlite::Result<UnassignOutcome> {
-        let updated = self.connection.execute(
-            "UPDATE team_assignments SET ended_at = unixepoch()
-             WHERE team_key = ?1 AND ended_at IS NULL",
-            [team.key],
-        )?;
-        Ok(if updated == 0 {
-            UnassignOutcome::AlreadyUnassigned
-        } else {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated: Option<(i64, i64)> = transaction
+            .query_row(
+                "UPDATE team_assignments SET ended_at = unixepoch()
+             WHERE team_key = ?1 AND ended_at IS NULL RETURNING assignment_id, ended_at",
+                [team.key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let outcome = if let Some((assignment_id, ended_at)) = updated {
+            transaction.execute("UPDATE scheme_submissions SET status = 'assignment_ended', decision_at = ?1, image_format = NULL, image_bytes = NULL WHERE assignment_id = ?2 AND status = 'pending'", params![ended_at, assignment_id])?;
             UnassignOutcome::Unassigned
-        })
+        } else {
+            UnassignOutcome::AlreadyUnassigned
+        };
+        transaction.commit()?;
+        Ok(outcome)
+    }
+
+    pub(crate) fn current_assignment_for(
+        &self,
+        team: &Team,
+        member_id: u64,
+    ) -> rusqlite::Result<Option<i64>> {
+        self.connection.query_row("SELECT assignment_id FROM team_assignments WHERE team_key = ?1 AND member_id = ?2 AND ended_at IS NULL", params![team.key, member_id.to_string()], |row| row.get(0)).optional()
+    }
+
+    pub(crate) fn has_upload(&self, upload_id: u64) -> rusqlite::Result<bool> {
+        self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scheme_submissions WHERE upload_interaction_id = ?1)",
+            [upload_id.to_string()],
+            |row| row.get(0),
+        )
+    }
+
+    pub(crate) fn accept_submission(
+        &mut self,
+        team: &Team,
+        assignment_id: i64,
+        member_id: u64,
+        upload_id: u64,
+        image: &SubmissionImage,
+    ) -> rusqlite::Result<UploadOutcome> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let upload_id = upload_id.to_string();
+        let replay: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scheme_submissions WHERE upload_interaction_id = ?1)",
+            [&upload_id],
+            |row| row.get(0),
+        )?;
+        if replay {
+            return Ok(UploadOutcome::Replay);
+        }
+        let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM team_assignments WHERE assignment_id = ?1 AND team_key = ?2 AND member_id = ?3 AND ended_at IS NULL)", params![assignment_id, team.key, member_id.to_string()], |row| row.get(0))?;
+        if !current {
+            return Ok(UploadOutcome::AssignmentChanged);
+        }
+        let threshold: i64 = tx.query_row(
+            "SELECT approval_threshold FROM league_settings WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.execute("UPDATE scheme_submissions SET status = 'superseded', decision_at = unixepoch(), image_format = NULL, image_bytes = NULL WHERE assignment_id = ?1 AND status = 'pending'", [assignment_id])?;
+        let format = match image.format {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpeg",
+        };
+        tx.execute("INSERT INTO scheme_submissions (assignment_id, upload_interaction_id, approval_threshold, status, image_format, image_bytes) VALUES (?1, ?2, ?3, 'pending', ?4, ?5)", params![assignment_id, upload_id, threshold, format, image.bytes])?;
+        tx.commit()?;
+        Ok(UploadOutcome::Accepted)
     }
 }
