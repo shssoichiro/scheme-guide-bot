@@ -1,7 +1,7 @@
 # Scheme Guide Bot
 
-A Discord bot for one College Football 27 Dynasty League. League Admins use it
-to assign Teams to current human server members and to end those assignments.
+A Discord bot for one College Football 27 Dynasty League. League Admins manage
+Team Assignments and list pending Scheme Submissions.
 
 Before enabling a League deployment, complete the test-server smoke test below
 and compare the full [Team catalog](src/catalog.rs) against the shipped College
@@ -24,6 +24,8 @@ application, and a persistent directory for the database.
    **Use Application Commands** in the Office. Discord server owners and users
    with **Administrator** can still see the channel, but they need the League
    Admin role to run the bot's commands. Preserve these permissions after setup.
+   Give eligible members **View Channel** and **Use Application Commands** in
+   the bot channel, and verify they can use the screenshot attachment option.
 4. Set these environment variables and run `cargo run --locked`.
 
 | Variable | Value |
@@ -37,6 +39,11 @@ application, and a persistent directory for the database.
 
 The bot creates a database if the file does not exist. An existing League
 database only opens for the Discord server it was created for.
+Back up the database using a SQLite-consistent backup and test restoring it.
+Submission images are stored in the database and may also remain in backups
+after replacement or unassignment. The submission schema upgrades older
+databases; older bot versions may refuse to open an upgraded database. Back up
+before upgrading and plan a restore before downgrading.
 
 ## Manage Team Assignments
 
@@ -48,22 +55,60 @@ A member may hold several Teams. Repeating the same assignment leaves it
 unchanged. To hand off an assigned Team, unassign it first. If a member leaves
 the server, their Team Assignments stay in place until a League Admin ends them.
 
+## Submit and list Scheme Cards
+
+In the bot channel, the Team's current assignee uses `/scheme submit team
+screenshot`, choosing the Team from autocomplete and attaching one screenshot.
+The receipt is private. A League Admin must also be the current assignee to
+submit. Commands do not work in threads or DMs.
+
+Upload a static PNG or JPEG of at most 10 MiB. Images must be at most 8192
+pixels wide and high, at most 16,777,216 pixels total, and fit within the
+64 MiB decoded-image limit. Invalid or unreadable images leave the queue
+unchanged. A new accepted submission replaces the pending one for that
+assignment; unassigning the Team removes its pending submission from the queue.
+
+In the League Office, a member with the League Admin role can use `/league
+review` to list the pending queue privately. The list contains Team, assignee,
+submission time, and approval progress, not screenshots. This version does not
+post review messages or support approval and rejection.
+
 ## Smoke-test in a test server
 
 Use a disposable server and database with a League Admin who does not have
 **Administrator**, an Administrator who lacks the League Admin role, and two
-eligible assignees.
+eligible assignees. Use a persistent database file and small valid PNG and JPEG
+images, plus a corrupt or oversized attachment.
 
-1. Assign Oregon and Texas to the same member using Team autocomplete. Confirm
+1. As the League Admin, run `/league review` with no arguments in the League
+   Office. Confirm a private empty-queue reply.
+2. Assign Oregon and Texas to the same member using Team autocomplete. Confirm
    private success replies. Repeat Oregon for that member, then try Oregon with
    the other member. Expect a no-op and an occupied-Team reply, respectively.
    If the User picker offers a bot, try assigning it an unassigned Team; expect
    a rejection.
-2. Confirm the commands cannot make changes from the bot channel, an Office
+3. Confirm the commands cannot make changes from the bot channel, an Office
    thread, or the Administrator account without the League Admin role.
-   Confirm the guild commands are absent in DMs.
-3. Stop the bot, remove its **Send Messages** permission in the League Office,
+   As the League Admin, also run `/league review` in the bot channel and an
+   Office thread; confirm neither reveals the queue. Confirm the guild commands
+   are absent in DMs.
+4. As the Oregon assignee, use `/scheme submit` with the PNG in the bot
+   channel. Confirm a private receipt and that `/league review` in the Office
+   shows one Oregon entry with `0/1 approvals`, without posting the screenshot
+   or receipt publicly. Replace it with the JPEG and confirm only one Oregon
+   entry remains. Restart with the same database and confirm it persists.
+5. Assign additional Teams to an eligible assignee and submit a card for each
+   until `/league review` spans multiple pages. Confirm every page is visible
+   only to the requesting admin and that the listed members receive no pings.
+   Unassign those additional Teams and confirm only the Oregon entry remains.
+6. Try a corrupt or oversized attachment as the assignee, and a new submission
+   as the other member or a League Admin who is not the assignee. Also try
+   from the wrong channel and a thread. Confirm the Oregon entry is unchanged.
+   Confirm an Administrator without the League Admin role cannot list it.
+7. Unassign Oregon and assign it to the other member. Confirm the queue stays
+   empty for Oregon until the new assignee uploads.
+8. Stop the bot, remove its **Send Messages** permission in the League Office,
    and verify that startup fails. Restore the permission.
-4. Have the original assignee leave the server, then restart the bot with the
-   same file. Confirm Oregon is still occupied, then unassign it and assign it
-   to the remaining member.
+9. Have the new assignee leave the server, then restart the bot with the same
+   file. Confirm Oregon is still occupied, then unassign it and assign it back
+   to the original member.

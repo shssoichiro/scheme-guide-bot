@@ -79,24 +79,65 @@ fn only_complete_static_images_within_decoder_budget_are_accepted() {
     assert!(!dimensions_within_limit(8192, 8192));
 }
 
-#[test]
-fn jpeg_rejects_more_than_64_baseline_scans() {
-    let jpeg = include_bytes!("../../../tests/fixtures/static.jpg");
-    let start = jpeg
-        .windows(2)
-        .position(|w| w == b"\xff\xda")
-        .expect("scan");
-    let mut image = jpeg[..start].to_vec();
-    for _ in 0..64 {
-        image.extend_from_slice(&jpeg[start..jpeg.len() - 2]);
+fn jpeg_scan(selectors: &[u8]) -> Vec<u8> {
+    let mut scan = vec![
+        0xff,
+        0xda,
+        0,
+        6 + 2 * selectors.len() as u8,
+        selectors.len() as u8,
+    ];
+    for &selector in selectors {
+        scan.extend_from_slice(&[selector, 0]);
     }
+    scan.extend_from_slice(&[0, 63, 0, 0x11]);
+    scan
+}
+
+fn jpeg_frame(marker: u8) -> Vec<u8> {
+    vec![
+        0xff, 0xd8, 0xff, marker, 0, 17, 8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
+    ]
+}
+
+#[test]
+fn jpeg_rejects_more_than_64_scans_independent_of_sequential_coverage() {
+    let mut image = jpeg_frame(0xc2);
+    for _ in 0..64 {
+        image.extend_from_slice(&jpeg_scan(&[1]));
+    }
+    let mut at_limit = image.clone();
+    at_limit.extend_from_slice(b"\xff\xd9");
+    assert!(valid_jpeg_container(&at_limit));
+    image.extend_from_slice(&jpeg_scan(&[1]));
     image.extend_from_slice(b"\xff\xd9");
-    // This synthetic stream exercises the marker boundary, not JPEG scan semantics.
-    assert!(valid_jpeg_container(&image));
-    image.truncate(image.len() - 2);
-    image.extend_from_slice(&jpeg[start..jpeg.len() - 2]);
-    image.extend_from_slice(b"\xff\xd9");
-    assert_eq!(validate_image(&image), Err(MediaError::Invalid));
+    assert!(!valid_jpeg_container(&image));
+}
+
+#[test]
+fn sequential_jpeg_scans_cover_each_frame_component_once() {
+    let multi_scan = include_bytes!("../../../tests/fixtures/sequential-subsets.jpg");
+    assert_eq!(validate_image(multi_scan), Ok(ImageFormat::Jpeg));
+    for marker in [0xc0, 0xc1] {
+        let mut image = jpeg_frame(marker);
+        image.extend_from_slice(&jpeg_scan(&[1, 2]));
+        image.extend_from_slice(&jpeg_scan(&[3]));
+        image.extend_from_slice(b"\xff\xd9");
+        assert!(valid_jpeg_container(&image));
+        let mut repeat = jpeg_frame(marker);
+        repeat.extend_from_slice(&jpeg_scan(&[1, 2]));
+        repeat.extend_from_slice(&jpeg_scan(&[2, 3]));
+        repeat.extend_from_slice(b"\xff\xd9");
+        assert!(!valid_jpeg_container(&repeat));
+        let mut incomplete = jpeg_frame(marker);
+        incomplete.extend_from_slice(&jpeg_scan(&[1, 2]));
+        incomplete.extend_from_slice(b"\xff\xd9");
+        assert!(!valid_jpeg_container(&incomplete));
+        let mut unknown = jpeg_frame(marker);
+        unknown.extend_from_slice(&jpeg_scan(&[1, 2, 4]));
+        unknown.extend_from_slice(b"\xff\xd9");
+        assert!(!valid_jpeg_container(&unknown));
+    }
 }
 
 #[test]
@@ -104,6 +145,24 @@ fn jpeg_rejects_data_after_first_image() {
     let jpeg = include_bytes!("../../../tests/fixtures/static.jpg");
     let mut image = jpeg.to_vec();
     image.extend_from_slice(b"extra\xff\xd9");
+    assert_eq!(validate_image(&image), Err(MediaError::Invalid));
+}
+
+#[test]
+fn jpeg_rejects_repeated_baseline_scan_after_all_components() {
+    let jpeg = include_bytes!("../../../tests/fixtures/static.jpg");
+    assert_eq!(validate_image(jpeg), Ok(ImageFormat::Jpeg));
+    let start = jpeg.windows(2).position(|w| w == b"\xff\xda").expect("SOS");
+    let mut repeated = jpeg[..jpeg.len() - 2].to_vec();
+    repeated.extend_from_slice(&jpeg[start..]);
+    assert_eq!(validate_image(&repeated), Err(MediaError::Invalid));
+}
+
+#[test]
+fn png_rejects_trailing_data_after_iend() {
+    let mut image = png(8, 8, false);
+    assert_eq!(validate_image(&image), Ok(ImageFormat::Png));
+    image.extend_from_slice(b"trailing data");
     assert_eq!(validate_image(&image), Err(MediaError::Invalid));
 }
 
@@ -120,9 +179,11 @@ fn jpeg_accepts_progressive_and_markers_inside_metadata() {
 
 #[test]
 fn jpeg_marker_walk_skips_metadata_stuffed_bytes_restart_and_fill() {
-    let bytes = b"\xff\xd8\xff\xfe\x00\x06\xff\xd9\xff\xda\xff\xda\x00\x02\
-        \x11\xff\x00\x22\xff\xd0\x33\xff\xff\xd9";
-    assert!(valid_jpeg_container(bytes));
+    let mut bytes = jpeg_frame(0xc2);
+    bytes.extend_from_slice(b"\xff\xfe\x00\x06\xff\xd9\xff\xda");
+    bytes.extend_from_slice(&jpeg_scan(&[1]));
+    bytes.extend_from_slice(b"\xff\x00\x22\xff\xd0\x33\xff\xff\xd9");
+    assert!(valid_jpeg_container(&bytes));
     assert!(!valid_jpeg_container(&bytes[..bytes.len() - 1]));
 }
 

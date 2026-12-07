@@ -1,6 +1,7 @@
 use super::submission::*;
 use super::*;
-use crate::league::test_support::assignment_rows;
+use crate::league::test_support::{assignment_rows, submission_rows};
+use crate::league::{ImageFormat, PendingSubmission, SubmissionImage, UploadOutcome};
 use serde_json::json;
 use serenity::all::{
     ChannelId, ChannelType, GuildChannel, GuildId, Member, PartialGuild, PermissionOverwrite,
@@ -269,13 +270,13 @@ async fn office_commands_write_only_when_authorized_and_valid() -> anyhow::Resul
 }
 
 #[test]
-fn guild_command_exposes_only_assignment_operations() -> anyhow::Result<()> {
+fn guild_command_exposes_assignment_and_pending_review() -> anyhow::Result<()> {
     let command = serde_json::to_value(league_command())?;
     assert_eq!(command["name"], "league");
     let options = command["options"]
         .as_array()
         .expect("league has subcommands");
-    assert_eq!(options.len(), 2);
+    assert_eq!(options.len(), 3);
     for (option, command, count) in [(&options[0], "assign", 2), (&options[1], "unassign", 1)] {
         assert_eq!(option["name"], command);
         assert_eq!(option["type"], 1);
@@ -290,6 +291,219 @@ fn guild_command_exposes_only_assignment_operations() -> anyhow::Result<()> {
     assert_eq!(member["name"], "member");
     assert_eq!(member["type"], 6);
     assert_eq!(member["required"], true);
+    assert_eq!(options[2]["name"], "review");
+    assert_eq!(options[2]["type"], 1);
+    assert!(options[2]["options"].as_array().is_none_or(Vec::is_empty));
+    let review: CommandData = serde_json::from_value(json!({
+        "id": "1", "name": "league", "type": 1,
+        "options": [{"name": "review", "type": 1, "options": []}]
+    }))?;
+    assert!(matches!(staff_action(&review), Some(StaffAction::Review)));
+    assert!(assignment_options(&review).is_none());
+    let filtered: CommandData = serde_json::from_value(json!({
+        "id": "1", "name": "league", "type": 1,
+        "options": [{"name": "review", "type": 1, "options": [
+            {"name": "team", "type": 3, "value": "oregon"}
+        ]}]
+    }))?;
+    assert!(staff_action(&filtered).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn review_lists_current_pending_after_reopen_and_denies_non_staff() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut store = League::open(&path, 100)?;
+    let oregon = find_team("oregon").expect("Oregon");
+    let texas = find_team("texas").expect("Texas");
+    let image = SubmissionImage {
+        format: ImageFormat::Png,
+        bytes: vec![1],
+    };
+    let settings = rusqlite::Connection::open(&path)?;
+    for (team, member, uploads) in [(oregon, 201, &[301, 302][..]), (texas, 202, &[303][..])] {
+        store.assign(team, member)?;
+        let assignment = store
+            .current_assignment_for(team, member)?
+            .expect("assignment");
+        for &upload in uploads {
+            if upload == 302 {
+                settings.execute("UPDATE league_settings SET approval_threshold = 2", [])?;
+            }
+            assert_eq!(
+                store.accept_submission(team, assignment, member, upload, &image)?,
+                UploadOutcome::Accepted
+            );
+            if upload == 302 {
+                settings.execute("UPDATE league_settings SET approval_threshold = 3", [])?;
+            }
+        }
+    }
+    store.unassign(texas)?;
+    drop(store);
+    let before = submission_rows(&path)?;
+    assert_eq!(before[0].approval_threshold, 1);
+    assert_eq!(before[1].approval_threshold, 2);
+    let replacement_time = before[1].submitted_at;
+    let store = Arc::new(Mutex::new(League::open(&path, 100)?));
+    let ids = ids();
+    let roles = [ids.admin_role_id];
+    let other_roles = [RoleId::new(131)];
+    let staff = StaffContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.office_channel_id,
+        role_ids: Some(&roles),
+    };
+    let no_lookup = |_: GuildId, _: UserId| -> std::future::Ready<MemberStatus> {
+        panic!("review must not look up a member")
+    };
+    let reply = execute_staff(
+        &ids,
+        staff,
+        StaffAction::Review,
+        Arc::clone(&store),
+        no_lookup,
+    )
+    .await?;
+    let StaffReply::Review(pages) = reply else {
+        panic!("expected review pages")
+    };
+    assert_eq!(pages.len(), 1);
+    let rows: Vec<_> = pages[0]
+        .lines()
+        .filter(|line| line.starts_with("- "))
+        .collect();
+    assert_eq!(
+        rows,
+        [format!(
+            "- Oregon — <@201> — <t:{replacement_time}:f> — 0/2 approvals"
+        )]
+    );
+    for denied in [
+        StaffContext {
+            guild_id: None,
+            ..staff
+        },
+        StaffContext {
+            guild_id: Some(GuildId::new(101)),
+            ..staff
+        },
+        StaffContext {
+            channel_id: ids.bot_channel_id,
+            ..staff
+        },
+        StaffContext {
+            channel_id: ChannelId::new(121),
+            ..staff
+        },
+        StaffContext {
+            role_ids: None,
+            ..staff
+        },
+        StaffContext {
+            role_ids: Some(&other_roles),
+            ..staff
+        },
+    ] {
+        assert_eq!(
+            execute_staff(
+                &ids,
+                denied,
+                StaffAction::Review,
+                Arc::clone(&store),
+                no_lookup
+            )
+            .await?,
+            StaffReply::Denied
+        );
+    }
+    assert_eq!(submission_rows(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn review_pages_preserve_every_row_and_fit_discord() {
+    assert_eq!(review_pages(&[]), ["No pending Scheme Submissions."]);
+    let pending: Vec<_> = (0..128)
+        .map(|i| PendingSubmission {
+            team_key: "oregon".into(),
+            member_id: 1000 + i,
+            submitted_at: 12345,
+            approval_threshold: 1,
+        })
+        .collect();
+    let pages = review_pages(&pending);
+    assert!(pages.len() > 1);
+    assert!(pages.iter().all(|page| page.len() <= 2_000));
+    let rows: Vec<_> = pages
+        .iter()
+        .flat_map(|page| page.lines().filter(|line| line.starts_with("- ")))
+        .collect();
+    let expected: Vec<_> = (0..128)
+        .map(|i| format!("- Oregon — <@{}> — <t:12345:f> — 0/1 approvals", 1000 + i))
+        .collect();
+    assert_eq!(rows, expected);
+    let unknown = PendingSubmission {
+        team_key: "unknown".into(),
+        member_id: 1,
+        submitted_at: 1,
+        approval_threshold: 2,
+    };
+    assert!(
+        review_pages(&[unknown])[0].contains("- Unknown Team — <@1> — <t:1:f> — 0/2 approvals")
+    );
+}
+
+#[tokio::test]
+async fn review_sorts_pending_and_reports_invalid_member_ids() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut store = League::open(&path, 100)?;
+    let image = SubmissionImage {
+        format: ImageFormat::Png,
+        bytes: vec![1],
+    };
+    for (key, member, upload) in [("texas", 202, 301), ("oregon", 201, 302)] {
+        let team = find_team(key).expect("team");
+        store.assign(team, member)?;
+        let assignment = store
+            .current_assignment_for(team, member)?
+            .expect("assignment");
+        store.accept_submission(team, assignment, member, upload, &image)?;
+    }
+    let rows = store.pending_submissions()?;
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.team_key.as_str())
+            .collect::<Vec<_>>(),
+        ["oregon", "texas"]
+    );
+    rusqlite::Connection::open(&path)?.execute(
+        "UPDATE team_assignments SET member_id = 'invalid' WHERE team_key = 'texas'",
+        [],
+    )?;
+    let ids = ids();
+    let roles = [ids.admin_role_id];
+    let staff = StaffContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.office_channel_id,
+        role_ids: Some(&roles),
+    };
+    let no_lookup = |_: GuildId, _: UserId| -> std::future::Ready<MemberStatus> {
+        panic!("review does not look up members")
+    };
+    assert!(
+        execute_staff(
+            &ids,
+            staff,
+            StaffAction::Review,
+            Arc::new(Mutex::new(store)),
+            no_lookup
+        )
+        .await
+        .is_err()
+    );
     Ok(())
 }
 

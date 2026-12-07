@@ -13,15 +13,15 @@ use serenity::all::{
     ChannelId, ChannelType, CommandData, CommandDataOption, CommandDataOptionValue,
     CommandInteraction, CommandOptionType, Context, CreateAllowedMentions,
     CreateAutocompleteResponse, CreateCommand, CreateCommandOption, CreateInteractionResponse,
-    CreateInteractionResponseMessage, EditInteractionResponse, EventHandler, GuildChannel, GuildId,
-    Http, HttpError, Interaction, Member, PartialGuild, PermissionOverwriteType, Permissions,
-    RoleId, UserId,
+    CreateInteractionResponseFollowup, CreateInteractionResponseMessage, EditInteractionResponse,
+    EventHandler, GuildChannel, GuildId, Http, HttpError, Interaction, Member, PartialGuild,
+    PermissionOverwriteType, Permissions, RoleId, UserId,
 };
 use serenity::async_trait;
 
 use crate::{
     catalog::{Team, autocomplete, find_team},
-    league::{AssignOutcome, League, UnassignOutcome},
+    league::{AssignOutcome, League, PendingSubmission, UnassignOutcome},
 };
 pub(crate) use submission::scheme_command;
 use submission::{
@@ -183,6 +183,7 @@ struct StaffContext<'a> {
 
 #[derive(Clone, Copy)]
 enum StaffAction<'a> {
+    Review,
     Assign {
         team_key: &'a str,
         member_id: UserId,
@@ -200,6 +201,7 @@ enum MemberStatus {
 
 #[derive(Debug, PartialEq, Eq)]
 enum StaffReply {
+    Review(Vec<String>),
     Denied,
     UnknownTeam,
     NotCurrentHuman,
@@ -238,8 +240,20 @@ where
     if !permits_staff(ids, ctx) {
         return Ok(StaffReply::Denied);
     }
+    if matches!(action, StaffAction::Review) {
+        return tokio::task::spawn_blocking(move || {
+            let league = league
+                .lock()
+                .map_err(|_| anyhow!("League database lock poisoned"))?;
+            Ok(StaffReply::Review(review_pages(
+                &league.pending_submissions()?,
+            )))
+        })
+        .await?;
+    }
     let team_key = match action {
         StaffAction::Assign { team_key, .. } | StaffAction::Unassign { team_key } => team_key,
+        StaffAction::Review => unreachable!("review returned above"),
     };
     let Some(team) = find_team(team_key) else {
         return Ok(StaffReply::UnknownTeam);
@@ -293,6 +307,11 @@ pub(crate) fn league_command() -> CreateCommand {
             )
             .add_sub_option(team()),
         )
+        .add_option(CreateCommandOption::new(
+            CommandOptionType::SubCommand,
+            "review",
+            "List pending Scheme Submissions",
+        ))
 }
 
 fn assignment_options(data: &CommandData) -> Option<(&str, &[CommandDataOption])> {
@@ -308,6 +327,18 @@ fn assignment_options(data: &CommandData) -> Option<(&str, &[CommandDataOption])
 }
 
 fn staff_action(data: &CommandData) -> Option<StaffAction<'_>> {
+    if let [
+        CommandDataOption {
+            name,
+            value: CommandDataOptionValue::SubCommand(options),
+            ..
+        },
+    ] = data.options.as_slice()
+        && name == "review"
+        && options.is_empty()
+    {
+        return Some(StaffAction::Review);
+    }
     let (subcommand, options) = assignment_options(data)?;
     let team = options.iter().find(|option| option.name == "team")?;
     let CommandDataOptionValue::String(team_key) = &team.value else {
@@ -329,6 +360,48 @@ fn staff_action(data: &CommandData) -> Option<StaffAction<'_>> {
     }
 }
 
+fn review_pages(pending: &[PendingSubmission]) -> Vec<String> {
+    if pending.is_empty() {
+        return vec!["No pending Scheme Submissions.".into()];
+    }
+    // Reserve enough space for the largest possible page number and total.
+    let heading_limit = format!(
+        "Pending Scheme Submissions ({}/{})\n",
+        pending.len(),
+        pending.len()
+    )
+    .len();
+    let mut pages = Vec::new();
+    let mut body = String::new();
+    for submission in pending {
+        let team = find_team(&submission.team_key).map_or("Unknown Team", |team| team.name);
+        let row = format!(
+            "- {} — <@{}> — <t:{}:f> — 0/{} approvals",
+            team, submission.member_id, submission.submitted_at, submission.approval_threshold
+        );
+        if !body.is_empty() && heading_limit + body.len() + 1 + row.len() > 2_000 {
+            pages.push(std::mem::take(&mut body));
+        }
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(&row);
+    }
+    pages.push(body);
+    let count = pages.len();
+    pages
+        .into_iter()
+        .enumerate()
+        .map(|(index, body)| {
+            if count == 1 {
+                format!("Pending Scheme Submissions\n{body}")
+            } else {
+                format!("Pending Scheme Submissions ({}/{count})\n{body}", index + 1)
+            }
+        })
+        .collect()
+}
+
 async fn member_status(http: &Http, guild_id: GuildId, user_id: UserId) -> MemberStatus {
     match http.get_member(guild_id, user_id).await {
         Ok(member) if member.user.id == user_id && !member.user.bot && !member.user.system => {
@@ -347,6 +420,7 @@ async fn member_status(http: &Http, guild_id: GuildId, user_id: UserId) -> Membe
 impl StaffReply {
     fn message(&self) -> &'static str {
         match self {
+            Self::Review(_) => "Pending Scheme Submissions",
             Self::Denied => "Only League Admins can manage Team Assignments in the League Office.",
             Self::UnknownTeam => "Unknown Team. Choose a Team from autocomplete.",
             Self::NotCurrentHuman => "Choose a current human member of this server.",
@@ -472,6 +546,7 @@ impl Handler {
         }
         let Some(action) = action else { return Ok(()) };
         interaction.defer_ephemeral(http).await?;
+        let is_review = matches!(action, StaffAction::Review);
         let reply = execute_staff(
             &self.ids,
             staff,
@@ -480,26 +555,45 @@ impl Handler {
             |guild, user| member_status(http, guild, user),
         )
         .await;
-        let message = match reply {
+        let pages = match reply {
+            Ok(StaffReply::Review(pages)) => pages,
             Ok(reply) => {
                 if reply == StaffReply::MemberLookupUnavailable {
                     tracing::warn!("Discord member lookup unavailable");
                 }
-                reply.message()
+                vec![reply.message().to_owned()]
             }
             Err(_) => {
-                tracing::error!("Team Assignment database operation failed");
-                "Couldn't save the Team Assignment change. Try again."
+                tracing::error!("League Office database operation failed");
+                vec![
+                    if is_review {
+                        "Couldn't list pending Scheme Submissions. Try again."
+                    } else {
+                        "Couldn't save the Team Assignment change. Try again."
+                    }
+                    .to_owned(),
+                ]
             }
         };
         interaction
             .edit_response(
                 http,
                 EditInteractionResponse::new()
-                    .content(message)
+                    .content(&pages[0])
                     .allowed_mentions(CreateAllowedMentions::new()),
             )
             .await?;
+        for page in pages.iter().skip(1) {
+            interaction
+                .create_followup(
+                    http,
+                    CreateInteractionResponseFollowup::new()
+                        .content(page)
+                        .ephemeral(true)
+                        .allowed_mentions(CreateAllowedMentions::new()),
+                )
+                .await?;
+        }
         Ok(())
     }
 }

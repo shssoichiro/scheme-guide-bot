@@ -108,6 +108,9 @@ fn valid_jpeg_container(bytes: &[u8]) -> bool {
     let mut pos = 2;
     let mut scanning = false;
     let mut scans = 0;
+    let mut sequential = None;
+    let mut frame_components = [false; 256];
+    let mut scanned_components = [false; 256];
     while pos < bytes.len() {
         if scanning {
             while pos < bytes.len() && bytes[pos] != 0xff {
@@ -128,7 +131,9 @@ fn valid_jpeg_container(bytes: &[u8]) -> bool {
             continue;
         }
         if marker == 0xd9 {
-            return scans > 0 && pos == bytes.len();
+            return scans > 0
+                && pos == bytes.len()
+                && (sequential == Some(false) || scanned_components == frame_components);
         }
         if marker == 0x01 {
             continue;
@@ -142,6 +147,48 @@ fn valid_jpeg_container(bytes: &[u8]) -> bool {
         let length = u16::from_be_bytes([length[0], length[1]]) as usize;
         if length < 2 || length > bytes.len() - pos {
             return false;
+        }
+        if matches!(marker, 0xc0..=0xc2) {
+            if sequential.is_some() || length < 8 {
+                return false;
+            }
+            let count = bytes[pos + 7] as usize;
+            if !(1..=4).contains(&count) || length != 8 + 3 * count {
+                return false;
+            }
+            for i in 0..count {
+                let id = bytes[pos + 8 + 3 * i] as usize;
+                if frame_components[id] {
+                    return false;
+                }
+                frame_components[id] = true;
+            }
+            sequential = Some(marker != 0xc2);
+        }
+        if marker == 0xda {
+            let Some(is_sequential) = sequential else {
+                return false;
+            };
+            if length < 6 {
+                return false;
+            }
+            let count = bytes[pos + 2] as usize;
+            if !(1..=4).contains(&count) || length != 6 + 2 * count {
+                return false;
+            }
+            let mut scan_components = [false; 256];
+            for i in 0..count {
+                let id = bytes[pos + 3 + 2 * i] as usize;
+                // Sequential scans partition the frame; progressive scans revisit components.
+                if !frame_components[id]
+                    || scan_components[id]
+                    || (is_sequential && scanned_components[id])
+                {
+                    return false;
+                }
+                scan_components[id] = true;
+                scanned_components[id] = true;
+            }
         }
         pos += length;
         scanning = marker == 0xda;
@@ -200,6 +247,9 @@ fn valid_png_zlib(bytes: &[u8]) -> bool {
         }
         pos = end + 4;
         if &header[4..] == b"IEND" {
+            if pos != bytes.len() {
+                return false;
+            }
             // The inflater can consume the last input while retaining decoded output.
             while !finished {
                 let before_out = decoder.total_out();
