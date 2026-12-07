@@ -1,0 +1,473 @@
+#[cfg(test)]
+mod tests;
+
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+};
+
+use anyhow::{Context as _, anyhow, ensure};
+use serenity::all::{
+    ChannelId, ChannelType, CommandData, CommandDataOption, CommandDataOptionValue,
+    CommandInteraction, CommandOptionType, Context, CreateAllowedMentions,
+    CreateAutocompleteResponse, CreateCommand, CreateCommandOption, CreateInteractionResponse,
+    CreateInteractionResponseMessage, EditInteractionResponse, EventHandler, GuildChannel, GuildId,
+    Http, HttpError, Interaction, Member, PartialGuild, PermissionOverwriteType, Permissions,
+    RoleId, UserId,
+};
+use serenity::async_trait;
+
+use crate::{
+    catalog::{Team, autocomplete, find_team},
+    league::{AssignOutcome, League, UnassignOutcome},
+};
+
+#[derive(Clone, Copy)]
+pub(crate) struct DiscordIds {
+    pub guild_id: GuildId,
+    pub bot_channel_id: ChannelId,
+    pub office_channel_id: ChannelId,
+    pub admin_role_id: RoleId,
+}
+
+pub(crate) async fn validate_startup(http: &Http, ids: &DiscordIds) -> anyhow::Result<()> {
+    let guild = ids
+        .guild_id
+        .to_partial_guild(http)
+        .await
+        .map_err(|_| anyhow!("cannot load the configured Discord server"))?;
+    let bot = http
+        .get_current_user()
+        .await
+        .map_err(|_| anyhow!("cannot authenticate the Discord bot"))?;
+    let bot_member = http
+        .get_member(ids.guild_id, bot.id)
+        .await
+        .map_err(|_| anyhow!("cannot find the bot in the configured Discord server"))?;
+    ensure!(
+        bot_member.user.id == bot.id && bot_member.user.bot,
+        "unexpected Discord bot identity"
+    );
+    let bot_channel = ids
+        .bot_channel_id
+        .to_channel(http)
+        .await
+        .ok()
+        .and_then(|c| c.guild())
+        .context("cannot load the configured bot channel")?;
+    let office = ids
+        .office_channel_id
+        .to_channel(http)
+        .await
+        .ok()
+        .and_then(|c| c.guild())
+        .context("cannot load the configured League Office")?;
+    check_setup(ids, &guild, &bot_member, &bot_channel, &office)
+}
+
+fn check_setup(
+    ids: &DiscordIds,
+    guild: &PartialGuild,
+    bot: &Member,
+    bot_channel: &GuildChannel,
+    office: &GuildChannel,
+) -> anyhow::Result<()> {
+    ensure!(
+        guild.id == ids.guild_id && bot.guild_id == ids.guild_id,
+        "Discord server or bot membership does not match the configuration"
+    );
+    ensure!(
+        ids.bot_channel_id != ids.office_channel_id,
+        "the bot channel and League Office must differ"
+    );
+    for (label, channel, expected_id) in [
+        ("bot channel", bot_channel, ids.bot_channel_id),
+        ("League Office", office, ids.office_channel_id),
+    ] {
+        ensure!(
+            channel.id == expected_id
+                && channel.guild_id == ids.guild_id
+                && channel.kind == ChannelType::Text,
+            "{label} must be the configured text channel in the configured Discord server"
+        );
+        ensure!(
+            guild
+                .user_permissions_in(channel, bot)
+                .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES),
+            "bot needs View Channel and Send Messages in the {label}"
+        );
+    }
+
+    let everyone_id = RoleId::new(ids.guild_id.get());
+    ensure!(
+        ids.admin_role_id != everyone_id,
+        "the League Admin role cannot be @everyone"
+    );
+    let everyone = guild
+        .roles
+        .get(&everyone_id)
+        .context("Discord server is missing @everyone")?;
+    let admin = guild
+        .roles
+        .get(&ids.admin_role_id)
+        .context("the League Admin role is missing")?;
+    ensure!(
+        admin.tags.bot_id.is_none(),
+        "the League Admin role cannot be a Discord-managed bot role"
+    );
+    let everyone_overwrite = office
+        .permission_overwrites
+        .iter()
+        .find(|entry| entry.kind == PermissionOverwriteType::Role(everyone_id))
+        .context("the League Office must deny View Channel to @everyone")?;
+    ensure!(
+        everyone_overwrite.deny.contains(Permissions::VIEW_CHANNEL),
+        "the League Office must deny View Channel to @everyone"
+    );
+    let staff_overwrite = office
+        .permission_overwrites
+        .iter()
+        .find(|entry| entry.kind == PermissionOverwriteType::Role(ids.admin_role_id))
+        .context("the League Office must allow View Channel for the League Admin role")?;
+    ensure!(
+        staff_overwrite.allow.contains(Permissions::VIEW_CHANNEL),
+        "the League Office must allow View Channel for the League Admin role"
+    );
+
+    for entry in office
+        .permission_overwrites
+        .iter()
+        .filter(|entry| entry.allow.contains(Permissions::VIEW_CHANNEL))
+    {
+        let approved = match entry.kind {
+            PermissionOverwriteType::Member(user_id) => user_id == bot.user.id,
+            PermissionOverwriteType::Role(role_id) => {
+                role_id == ids.admin_role_id
+                    || guild
+                        .roles
+                        .get(&role_id)
+                        .is_some_and(|role| role.managed && role.tags.bot_id == Some(bot.user.id))
+            }
+            _ => false,
+        };
+        ensure!(
+            approved,
+            "the League Office grants View Channel to a role or member outside the League Admin role and bot"
+        );
+    }
+
+    let base = everyone.permissions | admin.permissions;
+    if !base.contains(Permissions::ADMINISTRATOR) {
+        let permissions = (base - everyone_overwrite.deny) | everyone_overwrite.allow;
+        let permissions = (permissions - staff_overwrite.deny) | staff_overwrite.allow;
+        ensure!(
+            permissions.contains(Permissions::USE_APPLICATION_COMMANDS),
+            "League Admins need Use Application Commands in the League Office"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct StaffContext<'a> {
+    guild_id: Option<GuildId>,
+    channel_id: ChannelId,
+    role_ids: Option<&'a [RoleId]>,
+}
+
+#[derive(Clone, Copy)]
+enum StaffAction<'a> {
+    Assign {
+        team_key: &'a str,
+        member_id: UserId,
+    },
+    Unassign {
+        team_key: &'a str,
+    },
+}
+
+enum MemberStatus {
+    Human,
+    NotCurrentHuman,
+    Unavailable,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StaffReply {
+    Denied,
+    UnknownTeam,
+    NotCurrentHuman,
+    MemberLookupUnavailable,
+    Assign(AssignOutcome),
+    Unassign(UnassignOutcome),
+}
+
+fn permits_staff(ids: &DiscordIds, ctx: StaffContext<'_>) -> bool {
+    ctx.guild_id == Some(ids.guild_id)
+        && ctx.channel_id == ids.office_channel_id
+        && ctx
+            .role_ids
+            .is_some_and(|roles| roles.contains(&ids.admin_role_id))
+}
+
+fn staff_choices(ids: &DiscordIds, ctx: StaffContext<'_>, query: &str) -> Vec<&'static Team> {
+    if permits_staff(ids, ctx) {
+        autocomplete(query)
+    } else {
+        Vec::new()
+    }
+}
+
+async fn execute_staff<F, Fut>(
+    ids: &DiscordIds,
+    ctx: StaffContext<'_>,
+    action: StaffAction<'_>,
+    league: Arc<Mutex<League>>,
+    lookup: F,
+) -> anyhow::Result<StaffReply>
+where
+    F: FnOnce(GuildId, UserId) -> Fut + Send,
+    Fut: Future<Output = MemberStatus> + Send,
+{
+    if !permits_staff(ids, ctx) {
+        return Ok(StaffReply::Denied);
+    }
+    let team_key = match action {
+        StaffAction::Assign { team_key, .. } | StaffAction::Unassign { team_key } => team_key,
+    };
+    let Some(team) = find_team(team_key) else {
+        return Ok(StaffReply::UnknownTeam);
+    };
+    let member = if let StaffAction::Assign { member_id, .. } = action {
+        match lookup(ids.guild_id, member_id).await {
+            MemberStatus::Human => Some(member_id.get()),
+            MemberStatus::NotCurrentHuman => return Ok(StaffReply::NotCurrentHuman),
+            MemberStatus::Unavailable => return Ok(StaffReply::MemberLookupUnavailable),
+        }
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut league = league
+            .lock()
+            .map_err(|_| anyhow!("League database lock poisoned"))?;
+        match member {
+            Some(member_id) => Ok(StaffReply::Assign(league.assign(team, member_id)?)),
+            None => Ok(StaffReply::Unassign(league.unassign(team)?)),
+        }
+    })
+    .await?
+}
+
+pub(crate) fn league_command() -> CreateCommand {
+    let team = || {
+        CreateCommandOption::new(CommandOptionType::String, "team", "Dynasty Team")
+            .required(true)
+            .set_autocomplete(true)
+    };
+    CreateCommand::new("league")
+        .description("Manage Team Assignments in the League Office")
+        .add_option(
+            CreateCommandOption::new(CommandOptionType::SubCommand, "assign", "Assign a Team")
+                .add_sub_option(team())
+                .add_sub_option(
+                    CreateCommandOption::new(
+                        CommandOptionType::User,
+                        "member",
+                        "Current server member",
+                    )
+                    .required(true),
+                ),
+        )
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "unassign",
+                "End a Team Assignment",
+            )
+            .add_sub_option(team()),
+        )
+}
+
+fn assignment_options(data: &CommandData) -> Option<(&str, &[CommandDataOption])> {
+    let [subcommand] = data.options.as_slice() else {
+        return None;
+    };
+    match (&*subcommand.name, &subcommand.value) {
+        (name @ ("assign" | "unassign"), CommandDataOptionValue::SubCommand(options)) => {
+            Some((name, options))
+        }
+        _ => None,
+    }
+}
+
+fn staff_action(data: &CommandData) -> Option<StaffAction<'_>> {
+    let (subcommand, options) = assignment_options(data)?;
+    let team = options.iter().find(|option| option.name == "team")?;
+    let CommandDataOptionValue::String(team_key) = &team.value else {
+        return None;
+    };
+    match subcommand {
+        "assign" if options.len() == 2 => {
+            let member = options.iter().find(|option| option.name == "member")?;
+            let CommandDataOptionValue::User(member_id) = member.value else {
+                return None;
+            };
+            Some(StaffAction::Assign {
+                team_key,
+                member_id,
+            })
+        }
+        "unassign" if options.len() == 1 => Some(StaffAction::Unassign { team_key }),
+        _ => None,
+    }
+}
+
+async fn member_status(http: &Http, guild_id: GuildId, user_id: UserId) -> MemberStatus {
+    match http.get_member(guild_id, user_id).await {
+        Ok(member) if member.user.id == user_id && !member.user.bot && !member.user.system => {
+            MemberStatus::Human
+        }
+        Ok(_) => MemberStatus::NotCurrentHuman,
+        Err(serenity::Error::Http(HttpError::UnsuccessfulRequest(response)))
+            if response.error.code == 10007 =>
+        {
+            MemberStatus::NotCurrentHuman
+        }
+        Err(_) => MemberStatus::Unavailable,
+    }
+}
+
+impl StaffReply {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::Denied => "Only League Admins can manage Team Assignments in the League Office.",
+            Self::UnknownTeam => "Unknown Team. Choose a Team from autocomplete.",
+            Self::NotCurrentHuman => "Choose a current human member of this server.",
+            Self::MemberLookupUnavailable => "Couldn't verify server membership. Try again.",
+            Self::Assign(AssignOutcome::Assigned) => "Team assigned.",
+            Self::Assign(AssignOutcome::AlreadyAssigned) => "That member already holds this Team.",
+            Self::Assign(AssignOutcome::Occupied) => {
+                "This Team is already assigned. Unassign it before assigning it to someone else."
+            }
+            Self::Unassign(UnassignOutcome::Unassigned) => "Team unassigned.",
+            Self::Unassign(UnassignOutcome::AlreadyUnassigned) => {
+                "This Team is already unassigned."
+            }
+        }
+    }
+}
+
+pub(crate) struct Handler {
+    ids: DiscordIds,
+    league: Arc<Mutex<League>>,
+}
+
+impl Handler {
+    pub(crate) fn new(ids: DiscordIds, league: Arc<Mutex<League>>) -> Self {
+        Self { ids, league }
+    }
+
+    async fn command(
+        &self,
+        http: &Http,
+        interaction: &CommandInteraction,
+        staff: StaffContext<'_>,
+    ) -> serenity::Result<()> {
+        let action = staff_action(&interaction.data);
+        let immediate = if !permits_staff(&self.ids, staff) {
+            Some(StaffReply::Denied.message())
+        } else if action.is_none() {
+            Some("Invalid Team Assignment command.")
+        } else {
+            None
+        };
+        if let Some(message) = immediate {
+            return interaction
+                .create_response(
+                    http,
+                    CreateInteractionResponse::Message(
+                        CreateInteractionResponseMessage::new()
+                            .content(message)
+                            .ephemeral(true)
+                            .allowed_mentions(CreateAllowedMentions::new()),
+                    ),
+                )
+                .await;
+        }
+        let Some(action) = action else { return Ok(()) };
+        interaction.defer_ephemeral(http).await?;
+        let reply = execute_staff(
+            &self.ids,
+            staff,
+            action,
+            Arc::clone(&self.league),
+            |guild, user| member_status(http, guild, user),
+        )
+        .await;
+        let message = match reply {
+            Ok(reply) => {
+                if reply == StaffReply::MemberLookupUnavailable {
+                    tracing::warn!("Discord member lookup unavailable");
+                }
+                reply.message()
+            }
+            Err(_) => {
+                tracing::error!("Team Assignment database operation failed");
+                "Couldn't save the Team Assignment change. Try again."
+            }
+        };
+        interaction
+            .edit_response(
+                http,
+                EditInteractionResponse::new()
+                    .content(message)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl EventHandler for Handler {
+    async fn interaction_create(&self, ctx: Context, interaction: Interaction) {
+        let (interaction, is_autocomplete) = match interaction {
+            Interaction::Command(interaction) => (interaction, false),
+            Interaction::Autocomplete(interaction) => (interaction, true),
+            _ => return,
+        };
+        if interaction.data.name != "league" {
+            return;
+        }
+        let staff = StaffContext {
+            guild_id: interaction.guild_id,
+            channel_id: interaction.channel_id,
+            role_ids: interaction
+                .member
+                .as_ref()
+                .map(|member| member.roles.as_slice()),
+        };
+        let http = ctx.http.as_ref();
+        let result = if is_autocomplete {
+            let mut response = CreateAutocompleteResponse::new();
+            if assignment_options(&interaction.data).is_some()
+                && let Some(option) = interaction.data.autocomplete()
+                && option.name == "team"
+                && option.kind == CommandOptionType::String
+            {
+                for team in staff_choices(&self.ids, staff, option.value) {
+                    response = response.add_string_choice(team.name, team.key);
+                }
+            }
+            interaction
+                .create_response(http, CreateInteractionResponse::Autocomplete(response))
+                .await
+        } else {
+            self.command(http, &interaction, staff).await
+        };
+        if result.is_err() {
+            tracing::warn!(is_autocomplete, "couldn't respond to a League interaction");
+        }
+    }
+}
