@@ -15,7 +15,9 @@ use anyhow::{Context, anyhow, ensure};
 use serenity::all::{ChannelId, ClientBuilder, GatewayIntents, GuildId, Http, RoleId};
 
 use crate::{
-    discord::{DiscordIds, Handler, league_command, scheme_command, validate_startup},
+    discord::{
+        DiscordIds, Handler, league_command, preview_http, scheme_command, validate_startup,
+    },
     league::League,
 };
 
@@ -79,6 +81,7 @@ async fn run() -> anyhow::Result<()> {
         database_path,
     } = Config::from_env()?;
     let http = Http::new(&token);
+    let preview_http = preview_http(&token, reqwest::Client::builder())?;
     drop(token);
     validate_startup(&http, &ids).await?;
 
@@ -101,7 +104,11 @@ async fn run() -> anyhow::Result<()> {
         .map_err(|_| anyhow!("cannot register /scheme in the configured Discord server"))?;
 
     let mut client = ClientBuilder::new_with_http(http, GatewayIntents::GUILDS)
-        .event_handler(Handler::new(ids, Arc::new(Mutex::new(league)))?)
+        .event_handler(Handler::new(
+            ids,
+            Arc::new(Mutex::new(league)),
+            preview_http,
+        )?)
         .await
         .map_err(|_| anyhow!("cannot initialize the Discord gateway client"))?;
     tracing::info!(guild_id = %ids.guild_id, "League Office commands registered");

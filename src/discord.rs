@@ -22,8 +22,12 @@ use serenity::async_trait;
 
 use crate::{
     catalog::{Team, autocomplete, find_team},
-    league::{AssignOutcome, League, PendingSubmission, UnassignOutcome},
+    league::{
+        AssignOutcome, League, UnassignOutcome,
+        review::{ReviewEntry, ReviewProblem, ReviewStatus},
+    },
 };
+pub(crate) use review::preview_http;
 use review::{DeliveryOutcome, DiscordReviewTransport, ReviewDelivery, ReviewTransport};
 pub(crate) use submission::scheme_command;
 use submission::{
@@ -205,7 +209,9 @@ struct StaffContext<'a> {
 
 #[derive(Clone, Copy)]
 enum StaffAction<'a> {
-    Review,
+    Review {
+        team_key: Option<&'a str>,
+    },
     Assign {
         team_key: &'a str,
         member_id: UserId,
@@ -228,6 +234,7 @@ enum StaffReply {
     UnknownTeam,
     NotCurrentHuman,
     MemberLookupUnavailable,
+    RecoveryUnavailable,
     Assign(AssignOutcome),
     Unassign(UnassignOutcome),
     UnassignedNeedsCleanup,
@@ -264,14 +271,40 @@ where
     if !permits_staff(ids, ctx) {
         return Ok(StaffReply::Denied);
     }
-    if matches!(action, StaffAction::Review) {
+    if let StaffAction::Review { team_key } = action {
+        if let Some(key) = team_key {
+            let Some(team) = find_team(key) else {
+                return Ok(StaffReply::UnknownTeam);
+            };
+            let summary = match reviews.recover_team(team).await {
+                Ok(summary) => summary,
+                Err(_) => {
+                    tracing::error!("Team recovery database operation failed");
+                    return Ok(StaffReply::RecoveryUnavailable);
+                }
+            };
+            let message = if summary.completed + summary.failed + summary.deferred == 0 {
+                format!("No pending reviews or delivery problems for {}.", team.name)
+            } else {
+                let mut message = format!(
+                    "{}: {} review posts recovered or cleaned up; {} still need recovery.",
+                    team.name, summary.completed, summary.failed
+                );
+                if summary.deferred > 0 {
+                    message.push_str(&format!(" {} deferred.", summary.deferred));
+                }
+                message
+            };
+            return Ok(StaffReply::Review(vec![message]));
+        }
         return Ok(StaffReply::Review(review_pages(
-            &reviews.db(|league| league.pending_submissions()).await?,
+            &reviews.db(|league| league.review_queue(None)).await?,
+            ids.office_channel_id,
         )));
     }
     let team_key = match action {
         StaffAction::Assign { team_key, .. } | StaffAction::Unassign { team_key } => team_key,
-        StaffAction::Review => unreachable!("review returned above"),
+        StaffAction::Review { .. } => unreachable!("review returned above"),
     };
     let Some(team) = find_team(team_key) else {
         return Ok(StaffReply::UnknownTeam);
@@ -332,39 +365,46 @@ pub(crate) fn league_command() -> CreateCommand {
             )
             .add_sub_option(team()),
         )
-        .add_option(CreateCommandOption::new(
-            CommandOptionType::SubCommand,
-            "review",
-            "List pending Scheme Submissions",
-        ))
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "review",
+                "List pending Scheme Submissions",
+            )
+            .add_sub_option(team().required(false)),
+        )
 }
 
-fn assignment_options(data: &CommandData) -> Option<(&str, &[CommandDataOption])> {
+fn league_options(data: &CommandData) -> Option<(&str, &[CommandDataOption])> {
     let [subcommand] = data.options.as_slice() else {
         return None;
     };
     match (&*subcommand.name, &subcommand.value) {
-        (name @ ("assign" | "unassign"), CommandDataOptionValue::SubCommand(options)) => {
-            Some((name, options))
-        }
+        (
+            name @ ("assign" | "unassign" | "review"),
+            CommandDataOptionValue::SubCommand(options),
+        ) => Some((name, options)),
         _ => None,
     }
 }
 
 fn staff_action(data: &CommandData) -> Option<StaffAction<'_>> {
-    if let [
-        CommandDataOption {
-            name,
-            value: CommandDataOptionValue::SubCommand(options),
-            ..
-        },
-    ] = data.options.as_slice()
-        && name == "review"
-        && options.is_empty()
-    {
-        return Some(StaffAction::Review);
+    let (subcommand, options) = league_options(data)?;
+    if subcommand == "review" {
+        return match options {
+            [] => Some(StaffAction::Review { team_key: None }),
+            [
+                CommandDataOption {
+                    name,
+                    value: CommandDataOptionValue::String(team_key),
+                    ..
+                },
+            ] if name == "team" => Some(StaffAction::Review {
+                team_key: Some(team_key),
+            }),
+            _ => None,
+        };
     }
-    let (subcommand, options) = assignment_options(data)?;
     let team = options.iter().find(|option| option.name == "team")?;
     let CommandDataOptionValue::String(team_key) = &team.value else {
         return None;
@@ -385,9 +425,9 @@ fn staff_action(data: &CommandData) -> Option<StaffAction<'_>> {
     }
 }
 
-fn review_pages(pending: &[PendingSubmission]) -> Vec<String> {
+fn review_pages(pending: &[ReviewEntry], office_id: ChannelId) -> Vec<String> {
     if pending.is_empty() {
-        return vec!["No pending Scheme Submissions.".into()];
+        return vec!["No pending Scheme Submissions or Review Post delivery problems.".into()];
     }
     // Reserve enough space for the largest possible page number and total.
     let heading_limit = format!(
@@ -400,10 +440,54 @@ fn review_pages(pending: &[PendingSubmission]) -> Vec<String> {
     let mut body = String::new();
     for submission in pending {
         let team = find_team(&submission.team_key).map_or("Unknown Team", |team| team.name);
-        let row = format!(
-            "- {} — <@{}> — <t:{}:f> — 0/{} approvals",
-            team, submission.member_id, submission.submitted_at, submission.approval_threshold
-        );
+        let mut row = match submission.status {
+            ReviewStatus::Pending => format!(
+                "- {} — <@{}> — <t:{}:f> — {}/{} approvals",
+                team,
+                submission.member_id,
+                submission.submitted_at,
+                submission.approval_count,
+                submission.approval_threshold
+            ),
+            status => {
+                let outcome = match status {
+                    ReviewStatus::Approved => "Approved",
+                    ReviewStatus::Rejected => "Rejected",
+                    ReviewStatus::Superseded => "Superseded",
+                    ReviewStatus::AssignmentEnded => "Assignment ended",
+                    ReviewStatus::Pending => unreachable!(),
+                };
+                format!(
+                    "- {team} — {outcome} (submission #{})",
+                    submission.submission_id
+                )
+            }
+        };
+        let label = match submission.problem {
+            Some(ReviewProblem::OfficeUnverified) => Some("Office unverified"),
+            Some(ReviewProblem::CreateFailed) => Some("Create failed"),
+            Some(ReviewProblem::StorageFailed) => Some("Storage failed"),
+            Some(ReviewProblem::EditUnconfirmed) => Some("Edit unconfirmed"),
+            Some(ReviewProblem::EditFailed) => Some("Edit failed"),
+            Some(ReviewProblem::OldOfficeCleanupFailed) => Some("Old Office cleanup failed"),
+            None if submission.status != ReviewStatus::Pending => Some("Cleanup needed"),
+            None if submission
+                .post
+                .is_some_and(|post| post.channel_id != office_id.get()) =>
+            {
+                Some("Office changed")
+            }
+            None if submission.post.is_none()
+                || submission.rendered_status != Some(ReviewStatus::Pending) =>
+            {
+                Some("Post needed")
+            }
+            None => None,
+        };
+        if let Some(label) = label {
+            row.push_str(" — ");
+            row.push_str(label);
+        }
         if !body.is_empty() && heading_limit + body.len() + 1 + row.len() > 2_000 {
             pages.push(std::mem::take(&mut body));
         }
@@ -450,6 +534,9 @@ impl StaffReply {
             Self::UnknownTeam => "Unknown Team. Choose a Team from autocomplete.",
             Self::NotCurrentHuman => "Choose a current human member of this server.",
             Self::MemberLookupUnavailable => "Couldn't verify server membership. Try again.",
+            Self::RecoveryUnavailable => {
+                "Couldn't complete Team recovery. Try again; some posts may still need recovery."
+            }
             Self::Assign(AssignOutcome::Assigned) => "Team assigned.",
             Self::Assign(AssignOutcome::AlreadyAssigned) => "That member already holds this Team.",
             Self::Assign(AssignOutcome::Occupied) => {
@@ -472,10 +559,15 @@ pub(crate) struct Handler {
     cdn: reqwest::Client,
     uploads: tokio::sync::Semaphore,
     review_gate: tokio::sync::Mutex<()>,
+    preview_http: Http,
 }
 
 impl Handler {
-    pub(crate) fn new(ids: DiscordIds, league: Arc<Mutex<League>>) -> anyhow::Result<Self> {
+    pub(crate) fn new(
+        ids: DiscordIds,
+        league: Arc<Mutex<League>>,
+        preview_http: Http,
+    ) -> anyhow::Result<Self> {
         let cdn = attachment::cdn_client_builder()
             .build()
             .map_err(|_| anyhow!("cannot initialize image download client"))?;
@@ -485,6 +577,7 @@ impl Handler {
             cdn,
             uploads: tokio::sync::Semaphore::new(2),
             review_gate: tokio::sync::Mutex::new(()),
+            preview_http,
         })
     }
 
@@ -521,6 +614,7 @@ impl Handler {
         interaction.defer_ephemeral(http).await?;
         let transport = DiscordReviewTransport {
             http,
+            preview_http: &self.preview_http,
             ids: &self.ids,
         };
         let reviews = ReviewDelivery {
@@ -586,9 +680,10 @@ impl Handler {
         }
         let Some(action) = action else { return Ok(()) };
         interaction.defer_ephemeral(http).await?;
-        let is_review = matches!(action, StaffAction::Review);
+        let is_review = matches!(action, StaffAction::Review { .. });
         let transport = DiscordReviewTransport {
             http,
+            preview_http: &self.preview_http,
             ids: &self.ids,
         };
         let reviews = ReviewDelivery {
@@ -676,7 +771,7 @@ impl EventHandler for Handler {
         let result = if is_autocomplete {
             let mut response = CreateAutocompleteResponse::new();
             if interaction.data.name == "league"
-                && assignment_options(&interaction.data).is_some()
+                && league_options(&interaction.data).is_some()
                 && let Some(option) = interaction.data.autocomplete()
                 && option.name == "team"
                 && option.kind == CommandOptionType::String

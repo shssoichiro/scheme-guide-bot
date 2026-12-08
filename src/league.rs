@@ -17,13 +17,6 @@ pub(crate) struct League {
     connection: Connection,
 }
 
-pub(crate) struct PendingSubmission {
-    pub team_key: String,
-    pub member_id: u64,
-    pub submitted_at: i64,
-    pub approval_threshold: i64,
-}
-
 /// Optimized PNG pixels encoded for storage as a new Scheme Card.
 pub(crate) struct SubmissionImage {
     pub bytes: Vec<u8>,
@@ -53,30 +46,6 @@ pub(crate) enum UnassignOutcome {
 }
 
 impl League {
-    pub(crate) fn pending_submissions(&self) -> rusqlite::Result<Vec<PendingSubmission>> {
-        let mut statement = self.connection.prepare(
-            "SELECT a.team_key, a.member_id, s.submitted_at, s.approval_threshold
-             FROM scheme_submissions s JOIN team_assignments a ON a.assignment_id = s.assignment_id
-             WHERE s.status = 'pending' AND a.ended_at IS NULL ORDER BY a.team_key",
-        )?;
-        let rows = statement.query_map([], |row| {
-            let member_id: String = row.get(1)?;
-            Ok(PendingSubmission {
-                team_key: row.get(0)?,
-                member_id: member_id.parse().map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        1,
-                        rusqlite::types::Type::Text,
-                        Box::new(error),
-                    )
-                })?,
-                submitted_at: row.get(2)?,
-                approval_threshold: row.get(3)?,
-            })
-        })?;
-        rows.collect()
-    }
-
     pub(crate) fn open(path: &Path, guild_id: u64) -> anyhow::Result<Self> {
         let mut connection = Connection::open(path).context("open League database")?;
         connection.busy_timeout(Duration::from_secs(5))?;

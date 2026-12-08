@@ -1,6 +1,7 @@
 use rusqlite::{OptionalExtension, params};
 
 use super::League;
+use crate::catalog::Team;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReviewStatus {
@@ -69,6 +70,7 @@ pub(crate) struct ReviewEntry {
     pub submission_id: i64,
     pub team_key: String,
     pub member_id: u64,
+    pub submitted_at: i64,
     pub approval_threshold: i64,
     pub approval_count: i64,
     pub status: ReviewStatus,
@@ -124,7 +126,7 @@ impl League {
         self.connection.query_row(
             "SELECT s.submission_id, a.team_key, a.member_id, s.approval_threshold,
                     (SELECT count(*) FROM submission_approvals v WHERE v.submission_id = s.submission_id),
-                    s.status, d.channel_id, d.message_id, d.rendered_status, d.problem
+                    s.status, d.channel_id, d.message_id, d.rendered_status, d.problem, s.submitted_at
              FROM scheme_submissions s JOIN team_assignments a ON a.assignment_id = s.assignment_id
              LEFT JOIN review_delivery d ON d.submission_id = s.submission_id WHERE s.submission_id = ?1",
             [id],
@@ -142,6 +144,7 @@ impl League {
                     submission_id: row.get(0)?,
                     team_key: row.get(1)?,
                     member_id: snowflake(&row.get::<_, String>(2)?, 2)?,
+                    submitted_at: row.get(10)?,
                     approval_threshold: row.get(3)?,
                     approval_count: row.get(4)?,
                     status: status(&row.get::<_, String>(5)?, 5)?,
@@ -151,6 +154,28 @@ impl League {
                 })
             },
         ).optional()
+    }
+
+    pub(crate) fn review_queue(&self, team: Option<&Team>) -> rusqlite::Result<Vec<ReviewEntry>> {
+        let mut statement = self.connection.prepare(
+            "SELECT s.submission_id FROM scheme_submissions s
+             JOIN team_assignments a ON a.assignment_id = s.assignment_id
+             LEFT JOIN review_delivery d ON d.submission_id = s.submission_id
+             WHERE (?1 IS NULL OR a.team_key = ?1) AND
+               ((s.status = 'pending' AND a.ended_at IS NULL) OR
+                (s.status != 'pending' AND d.channel_id IS NOT NULL AND
+                 (d.rendered_status IS NOT s.status OR d.problem IS NOT NULL)))
+             ORDER BY a.team_key, (s.status = 'pending'), s.submission_id",
+        )?;
+        let ids = statement
+            .query_map([team.map(|team| team.key)], |row| row.get::<_, i64>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ids.into_iter()
+            .map(|id| {
+                self.review_entry(id)?
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)
+            })
+            .collect()
     }
 
     pub(crate) fn review_image(&self, id: i64) -> rusqlite::Result<Option<ReviewImage>> {

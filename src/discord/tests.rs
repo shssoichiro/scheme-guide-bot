@@ -1,7 +1,7 @@
 use super::submission::*;
 use super::*;
 use crate::league::test_support::{assignment_rows, submission_rows};
-use crate::league::{PendingSubmission, SubmissionImage, UploadOutcome};
+use crate::league::{SubmissionImage, UploadOutcome};
 use serde_json::json;
 use serenity::all::{
     ChannelId, ChannelType, GuildChannel, GuildId, Member, PartialGuild, PermissionOverwrite,
@@ -395,20 +395,41 @@ fn guild_command_exposes_assignment_and_pending_review() -> anyhow::Result<()> {
     assert_eq!(member["required"], true);
     assert_eq!(options[2]["name"], "review");
     assert_eq!(options[2]["type"], 1);
-    assert!(options[2]["options"].as_array().is_none_or(Vec::is_empty));
+    let review_team = &options[2]["options"][0];
+    assert_eq!(review_team["name"], "team");
+    assert_eq!(review_team["required"], false);
+    assert_eq!(review_team["autocomplete"], true);
     let review: CommandData = serde_json::from_value(json!({
         "id": "1", "name": "league", "type": 1,
         "options": [{"name": "review", "type": 1, "options": []}]
     }))?;
-    assert!(matches!(staff_action(&review), Some(StaffAction::Review)));
-    assert!(assignment_options(&review).is_none());
+    assert!(matches!(
+        staff_action(&review),
+        Some(StaffAction::Review { team_key: None })
+    ));
+    assert!(league_options(&review).is_some());
     let filtered: CommandData = serde_json::from_value(json!({
         "id": "1", "name": "league", "type": 1,
         "options": [{"name": "review", "type": 1, "options": [
             {"name": "team", "type": 3, "value": "oregon"}
         ]}]
     }))?;
-    assert!(staff_action(&filtered).is_none());
+    assert!(matches!(
+        staff_action(&filtered),
+        Some(StaffAction::Review {
+            team_key: Some("oregon")
+        })
+    ));
+    let mut invalid = filtered.clone();
+    if let CommandDataOptionValue::SubCommand(ref mut options) = invalid.options[0].value {
+        options.push(options[0].clone());
+    }
+    assert!(staff_action(&invalid).is_none());
+    let mut invalid = filtered.clone();
+    if let CommandDataOptionValue::SubCommand(ref mut options) = invalid.options[0].value {
+        options[0].value = CommandDataOptionValue::User(UserId::new(201));
+    }
+    assert!(staff_action(&invalid).is_none());
     Ok(())
 }
 
@@ -445,6 +466,10 @@ async fn review_lists_current_pending_after_reopen_and_denies_non_staff() -> any
     assert_eq!(before[0].approval_threshold, 1);
     assert_eq!(before[1].approval_threshold, 2);
     let replacement_time = before[1].submitted_at;
+    settings.execute(
+        "INSERT INTO submission_approvals (submission_id, admin_id) VALUES (?1, '203')",
+        [before[1].id],
+    )?;
     let store = Arc::new(Mutex::new(League::open(&path, 100)?));
     let fake = review::tests::Fake::default();
     let gate = tokio::sync::Mutex::new(());
@@ -466,7 +491,14 @@ async fn review_lists_current_pending_after_reopen_and_denies_non_staff() -> any
     let no_lookup = |_: GuildId, _: UserId| -> std::future::Ready<MemberStatus> {
         panic!("review must not look up a member")
     };
-    let reply = execute_staff(&ids, staff, StaffAction::Review, &delivery, no_lookup).await?;
+    let reply = execute_staff(
+        &ids,
+        staff,
+        StaffAction::Review { team_key: None },
+        &delivery,
+        no_lookup,
+    )
+    .await?;
     let StaffReply::Review(pages) = reply else {
         panic!("expected review pages")
     };
@@ -478,7 +510,7 @@ async fn review_lists_current_pending_after_reopen_and_denies_non_staff() -> any
     assert_eq!(
         rows,
         [format!(
-            "- Oregon — <@201> — <t:{replacement_time}:f> — 0/2 approvals"
+            "- Oregon — <@201> — <t:{replacement_time}:f> — 1/2 approvals — Post needed"
         )]
     );
     for denied in [
@@ -508,26 +540,107 @@ async fn review_lists_current_pending_after_reopen_and_denies_non_staff() -> any
         },
     ] {
         assert_eq!(
-            execute_staff(&ids, denied, StaffAction::Review, &delivery, no_lookup).await?,
+            execute_staff(
+                &ids,
+                denied,
+                StaffAction::Review { team_key: None },
+                &delivery,
+                no_lookup
+            )
+            .await?,
+            StaffReply::Denied
+        );
+        assert_eq!(
+            execute_staff(
+                &ids,
+                denied,
+                StaffAction::Review {
+                    team_key: Some("oregon")
+                },
+                &delivery,
+                no_lookup
+            )
+            .await?,
             StaffReply::Denied
         );
     }
+    assert_eq!(*fake.creates.lock().unwrap(), 0);
+    assert_eq!(*fake.edit_calls.lock().unwrap(), 0);
     assert_eq!(submission_rows(&path)?, before);
+    assert_eq!(
+        execute_staff(
+            &ids,
+            staff,
+            StaffAction::Review {
+                team_key: Some("unknown")
+            },
+            &delivery,
+            no_lookup
+        )
+        .await?,
+        StaffReply::UnknownTeam
+    );
+    assert_eq!(
+        execute_staff(
+            &ids,
+            staff,
+            StaffAction::Review {
+                team_key: Some("texas")
+            },
+            &delivery,
+            no_lookup
+        )
+        .await?,
+        StaffReply::Review(vec![
+            "No pending reviews or delivery problems for Texas.".into()
+        ])
+    );
+    assert_eq!(
+        execute_staff(
+            &ids,
+            staff,
+            StaffAction::Review {
+                team_key: Some("oregon")
+            },
+            &delivery,
+            no_lookup
+        )
+        .await?,
+        StaffReply::Review(vec![
+            "Oregon: 1 review posts recovered or cleaned up; 0 still need recovery.".into()
+        ])
+    );
     Ok(())
 }
 
 #[test]
 fn review_pages_preserve_every_row_and_fit_discord() {
-    assert_eq!(review_pages(&[]), ["No pending Scheme Submissions."]);
+    assert_eq!(
+        review_pages(&[], ChannelId::new(120)),
+        ["No pending Scheme Submissions or Review Post delivery problems."]
+    );
     let pending: Vec<_> = (0..128)
-        .map(|i| PendingSubmission {
+        .map(|i| ReviewEntry {
+            submission_id: i as i64,
             team_key: "oregon".into(),
             member_id: 1000 + i,
             submitted_at: 12345,
             approval_threshold: 1,
+            approval_count: 0,
+            status: if i % 2 == 0 {
+                ReviewStatus::Pending
+            } else {
+                ReviewStatus::Superseded
+            },
+            post: Some(crate::league::review::ReviewPost {
+                channel_id: 120,
+                message_id: 1,
+            }),
+            rendered_status: Some(ReviewStatus::Pending),
+            problem: None,
         })
         .collect();
-    let pages = review_pages(&pending);
+    let pages = review_pages(&pending, ChannelId::new(120));
     assert!(pages.len() > 1);
     assert!(pages.iter().all(|page| page.len() <= 2_000));
     let rows: Vec<_> = pages
@@ -535,17 +648,30 @@ fn review_pages_preserve_every_row_and_fit_discord() {
         .flat_map(|page| page.lines().filter(|line| line.starts_with("- ")))
         .collect();
     let expected: Vec<_> = (0..128)
-        .map(|i| format!("- Oregon — <@{}> — <t:12345:f> — 0/1 approvals", 1000 + i))
+        .map(|i| {
+            if i % 2 == 0 {
+                format!("- Oregon — <@{}> — <t:12345:f> — 0/1 approvals", 1000 + i)
+            } else {
+                format!("- Oregon — Superseded (submission #{i}) — Cleanup needed")
+            }
+        })
         .collect();
     assert_eq!(rows, expected);
-    let unknown = PendingSubmission {
+    let unknown = ReviewEntry {
+        submission_id: 1,
         team_key: "unknown".into(),
         member_id: 1,
         submitted_at: 1,
         approval_threshold: 2,
+        approval_count: 0,
+        status: ReviewStatus::Pending,
+        post: None,
+        rendered_status: None,
+        problem: None,
     };
     assert!(
-        review_pages(&[unknown])[0].contains("- Unknown Team — <@1> — <t:1:f> — 0/2 approvals")
+        review_pages(&[unknown], ChannelId::new(120))[0]
+            .contains("- Unknown Team — <@1> — <t:1:f> — 0/2 approvals")
     );
 }
 
@@ -563,7 +689,7 @@ async fn review_sorts_pending_and_reports_invalid_member_ids() -> anyhow::Result
             .expect("assignment");
         store.accept_submission(team, assignment, member, upload, &image)?;
     }
-    let rows = store.pending_submissions()?;
+    let rows = store.review_queue(None)?;
     assert_eq!(
         rows.iter()
             .map(|row| row.team_key.as_str())
@@ -595,9 +721,29 @@ async fn review_sorts_pending_and_reports_invalid_member_ids() -> anyhow::Result
         office_id: ChannelId::new(120),
     };
     assert!(
-        execute_staff(&ids, staff, StaffAction::Review, &delivery, no_lookup)
-            .await
-            .is_err()
+        execute_staff(
+            &ids,
+            staff,
+            StaffAction::Review { team_key: None },
+            &delivery,
+            no_lookup
+        )
+        .await
+        .is_err()
+    );
+    let recovery = execute_staff(
+        &ids,
+        staff,
+        StaffAction::Review {
+            team_key: Some("texas"),
+        },
+        &delivery,
+        no_lookup,
+    )
+    .await?;
+    assert_eq!(
+        recovery.message(),
+        "Couldn't complete Team recovery. Try again; some posts may still need recovery."
     );
     Ok(())
 }
@@ -614,6 +760,61 @@ fn submit_data() -> CommandData {
             "url": "https://cdn.discordapp.com/a?sig=123", "proxy_url": "https://media.discordapp.net/a"
         }}}
     })).expect("command fixture")
+}
+
+#[tokio::test]
+async fn stalled_preview_saves_submission_preserves_pointer_and_releases_gate() -> anyhow::Result<()>
+{
+    use crate::league::review::{ReviewProblem, ReviewStatus};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    league.assign(find_team("oregon").unwrap(), 201)?;
+    let store = Arc::new(Mutex::new(league));
+    let fake = review::tests::Fake::default();
+    let entered = Arc::new(tokio::sync::Barrier::new(2));
+    let release = Arc::new(tokio::sync::Barrier::new(2));
+    *fake.pause_preview.lock().unwrap() = Some((entered.clone(), release));
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    let ids = ids();
+    let ctx = SubmitContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.bot_channel_id,
+        member_id: Some(UserId::new(201)),
+    };
+    let data = submit_data();
+    let slots = tokio::sync::Semaphore::new(2);
+    let submit = execute_submit(
+        &ids,
+        ctx,
+        submit_action(&data).unwrap(),
+        301,
+        &delivery,
+        &slots,
+        |_| async { Ok(SubmissionImage { bytes: vec![7] }) },
+    );
+    tokio::pin!(submit);
+    tokio::select! {
+        _ = &mut submit => panic!("preview did not stall"),
+        _ = entered.wait() => {}
+    }
+    let reply = tokio::time::timeout(Duration::from_secs(7), &mut submit).await??;
+    assert_eq!(reply, SubmitReply::SavedNeedsRecovery);
+    let id = submission_rows(&path)?[0].id;
+    let entry = store.lock().unwrap().review_entry(id)?.unwrap();
+    assert_eq!(entry.status, ReviewStatus::Pending);
+    assert_eq!(entry.post.unwrap().message_id, 1000);
+    assert_eq!(entry.problem, Some(ReviewProblem::EditFailed));
+    assert!(gate.try_lock().is_ok());
+    Ok(())
 }
 
 #[tokio::test]

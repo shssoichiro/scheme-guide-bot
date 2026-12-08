@@ -17,7 +17,8 @@ a Discord bot application, and a persistent directory for the database.
    `applications.commands` scopes. Leave the Interactions Endpoint URL unset;
    the bot uses Discord's gateway and does not need privileged intents.
 2. Pick two different text channels in that server: the bot channel and the
-   League Office. Give the bot **View Channel** and **Send Messages** in both.
+   League Office. Give the bot **View Channel** and **Send Messages** in both,
+   and **Attach Files** in the Office.
 3. In the League Office, deny **View Channel** to `@everyone`. Grant it to the
    League Admin role and to the bot directly or through its Discord-managed role.
    Do not grant other roles or members access. Give League Admins
@@ -44,6 +45,8 @@ Submission images are stored in the database and may also remain in backups
 after replacement or unassignment. The submission schema upgrades older
 databases; older bot versions may refuse to open an upgraded database. Back up
 before upgrading and plan a restore before downgrading.
+Restoring a database snapshot cannot remove Discord posts created after that
+snapshot; inspect and remove those posts separately.
 
 ## Manage Team Assignments
 
@@ -76,52 +79,49 @@ resize it. Invalid or oversized images leave the queue unchanged. A new accepted
 submission replaces the pending one for that assignment; unassigning the Team
 removes its pending submission from the queue.
 
+The bot posts a private Review Post in the League Office after a submission is
+saved. If delivery fails, the receipt says the card was saved but needs staff
+recovery; the assignee does not need to upload again. Replacement and
+unassignment turn the old post into a text-only outcome.
+
 In the League Office, a member with the League Admin role can use `/league
-review` to list the pending queue privately. The list contains Team, assignee,
-submission time, and approval progress, not screenshots. This version does not
-post review messages or support approval and rejection.
+review` to list pending submissions and delivery problems privately. The list
+contains no screenshots. Use `/league review team:Oregon` to recover or clean up
+that Team's posts. Recovery preserves existing review progress; this version
+does not support approval or rejection actions. If recovery reports deferred
+posts, run it again.
+
+When moving the Office, keep both Offices private and retain the bot's edit
+access to the old Office until Team recovery confirms the old previews have
+been removed. Only then repurpose the old channel. A text-only placeholder left
+by an uncertain create is harmless and may be removed manually. The bot checks
+Office permissions when delivering, but Discord access can change later and
+copies already seen or saved cannot be retracted. Keep the Office private.
 
 ## Smoke-test in a test server
 
-Use a disposable server and database with a League Admin who does not have
-**Administrator**, an Administrator who lacks the League Admin role, and two
-eligible assignees. Use a persistent database file, a small BMP or lossless
-WebP, a PNG or JPEG, an animated GIF with visibly different frames, and a
-corrupt or oversized attachment.
+Use a disposable server, persistent test database, an assignee, a League Admin
+without **Administrator**, and an Administrator without the League Admin role.
+Do not use real Scheme Cards or production credentials.
 
-1. As the League Admin, run `/league review` with no arguments in the League
-   Office. Confirm a private empty-queue reply.
-2. Assign Oregon and Texas to the same member using Team autocomplete. Confirm
-   private success replies. Repeat Oregon for that member, then try Oregon with
-   the other member. Expect a no-op and an occupied-Team reply, respectively.
-   If the User picker offers a bot, try assigning it an unassigned Team; expect
-   a rejection.
-3. Confirm the commands cannot make changes from the bot channel, an Office
-   thread, or the Administrator account without the League Admin role.
-   As the League Admin, also run `/league review` in the bot channel and an
-   Office thread; confirm neither reveals the queue. Confirm the guild commands
-   are absent in DMs.
-4. As the Oregon assignee, use `/scheme submit` with the BMP or lossless WebP
-   in the bot channel. Confirm a private receipt. In the Office, `/league review`
-   should show one Oregon entry with `0/1 approvals`, without posting the
-   screenshot or receipt publicly. Replace it with the PNG or JPEG, then
-   restart with the same database and confirm only one Oregon entry remains.
-   In SQLite, confirm its pending row has `image_format = 'png'` and
-   `hex(substr(image_bytes, 1, 8))`
-   equals `89504E470D0A1A0A`. Submit the animated GIF and confirm the stored PNG
-   shows only the GIF's first frame.
-5. Assign additional Teams to an eligible assignee and submit a card for each
-   until `/league review` spans multiple pages. Confirm every page is visible
-   only to the requesting admin and that the listed members receive no pings.
-   Unassign those additional Teams and confirm only the Oregon entry remains.
-6. Try a corrupt or oversized attachment as the assignee, and a new submission
-   as the other member or a League Admin who is not the assignee. Also try
-   from the wrong channel and a thread. Confirm the Oregon entry is unchanged.
-   Confirm an Administrator without the League Admin role cannot list it.
-7. Unassign Oregon and assign it to the other member. Confirm the queue stays
-   empty for Oregon until the new assignee uploads.
-8. Stop the bot, remove its **Send Messages** permission in the League Office,
-   and verify that startup fails. Restore the permission.
-9. Have the new assignee leave the server, then restart the bot with the same
-   file. Confirm Oregon is still occupied, then unassign it and assign it back
-   to the original member.
+1. Submit a fixture in the bot channel. Expect a private receipt and one Office
+   post with Team, submitter, screenshot and `0/1 approvals`, without a ping.
+   Confirm the Administrator without the League Admin role cannot list or
+   recover; wrong channels, DMs and threads must not disclose or change data.
+2. While the bot runs, grant another role Office view or remove the bot's
+   **Attach Files** permission. Submit another fixture: it remains pending,
+   the receipt says recovery is needed, and no preview is attached. Restore
+   permissions, restart with the same database, then use `/league review` and
+   `/league review team:Oregon` to recover without another upload.
+3. Delete the pending Review Post and recover twice. Confirm only one
+   replacement appears with the same progress. Submit a replacement and
+   unassign the Team; confirm both old outcomes are text-only. Delete a closed
+   post and recover again; confirm it is not recreated.
+4. Check assignment handoff and duplicate assignment, then submit a corrupt or
+   oversized attachment and an animated image. Confirm invalid uploads leave
+   the queue unchanged and the animation is stored as one still. Create enough
+   pending submissions to span pages and confirm every private page is visible
+   without pinging the listed members.
+
+Back up the database before upgrading: older binaries refuse schema v3. Staff
+can recover earlier pending uploads on demand; startup does not repost history.

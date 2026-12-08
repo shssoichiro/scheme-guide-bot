@@ -1,7 +1,10 @@
 #[cfg(test)]
 pub(super) mod tests;
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context as _, anyhow};
 use serenity::{
@@ -14,7 +17,7 @@ use serenity::{
 
 use super::{DiscordIds, check_office};
 use crate::{
-    catalog::find_team,
+    catalog::{Team, find_team},
     league::{
         League,
         review::{ReviewImage, ReviewImageFormat, ReviewPost, ReviewProblem, ReviewStatus},
@@ -41,7 +44,21 @@ pub(super) trait ReviewTransport: Sync {
 
 pub(super) struct DiscordReviewTransport<'a> {
     pub(super) http: &'a Http,
+    pub(super) preview_http: &'a Http,
     pub(super) ids: &'a DiscordIds,
+}
+
+pub(crate) fn preview_http(token: &str, client: reqwest::ClientBuilder) -> anyhow::Result<Http> {
+    // SECURITY: A hidden rate-limit wait or retry would outlive the Office check.
+    let client = client
+        .retry(reqwest::retry::never())
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| anyhow!("cannot initialize preview client"))?;
+    Ok(serenity::http::HttpBuilder::new(token)
+        .client(client)
+        .ratelimiter_disabled(true)
+        .build())
 }
 
 fn review_placeholder() -> CreateMessage {
@@ -110,9 +127,15 @@ impl ReviewTransport for DiscordReviewTransport<'_> {
     }
 
     async fn edit(&self, post: ReviewPost, change: ReviewEdit) -> Result<(), EditFailure> {
+        // A timeout is ambiguous: Discord may have applied the edit.
+        let http = if change.image.is_some() {
+            self.preview_http
+        } else {
+            self.http
+        };
         ChannelId::new(post.channel_id)
             .edit_message(
-                self.http,
+                http,
                 MessageId::new(post.message_id),
                 review_edit_message(change),
             )
@@ -139,6 +162,12 @@ pub(super) enum DeliveryOutcome {
     NeedsRecovery,
 }
 
+pub(super) struct RecoverySummary {
+    pub(super) completed: usize,
+    pub(super) failed: usize,
+    pub(super) deferred: usize,
+}
+
 pub(super) struct ReviewDelivery<'a, D> {
     pub(super) league: &'a Arc<Mutex<League>>,
     pub(super) gate: &'a tokio::sync::Mutex<()>,
@@ -147,6 +176,50 @@ pub(super) struct ReviewDelivery<'a, D> {
 }
 
 impl<D: ReviewTransport> ReviewDelivery<'_, D> {
+    async fn verify_office(&self) -> bool {
+        tokio::time::timeout(Duration::from_secs(5), self.transport.verify_office())
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn create_placeholder(&self) -> Option<ReviewPost> {
+        tokio::time::timeout(Duration::from_secs(5), self.transport.create_placeholder())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn edit(&self, post: ReviewPost, change: ReviewEdit) -> Result<(), EditFailure> {
+        tokio::time::timeout(Duration::from_secs(5), self.transport.edit(post, change))
+            .await
+            .unwrap_or(Err(EditFailure::Unavailable))
+    }
+
+    pub(super) async fn recover_team(
+        &self,
+        team: &'static Team,
+    ) -> anyhow::Result<RecoverySummary> {
+        let guard = self.gate.lock().await;
+        let entries = self.db(move |db| db.review_queue(Some(team))).await?;
+        let mut summary = RecoverySummary {
+            completed: 0,
+            failed: 0,
+            deferred: 0,
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        for entry in entries {
+            if tokio::time::Instant::now() >= deadline {
+                summary.deferred += 1;
+                continue;
+            }
+            match self.project_locked(entry.submission_id, &guard).await {
+                DeliveryOutcome::Updated | DeliveryOutcome::NoPostNeeded => summary.completed += 1,
+                DeliveryOutcome::NeedsRecovery => summary.failed += 1,
+            }
+        }
+        Ok(summary)
+    }
+
     pub(super) async fn db<R: Send + 'static>(
         &self,
         work: impl FnOnce(&mut League) -> rusqlite::Result<R> + Send + 'static,
@@ -211,7 +284,6 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
                 ReviewStatus::Pending => unreachable!(),
             };
             match self
-                .transport
                 .edit(
                     post,
                     ReviewEdit {
@@ -246,22 +318,38 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
             }
         }
 
-        if entry
-            .post
-            .is_some_and(|post| post.channel_id != self.office_id.get())
-        {
-            return self
-                .problem(id, ReviewProblem::OldOfficeCleanupFailed)
-                .await;
-        }
         let mut post = entry.post;
+        if let Some(old) = post.filter(|post| post.channel_id != self.office_id.get()) {
+            match self
+                .edit(
+                    old,
+                    ReviewEdit {
+                        content: format!("{team} — Review moved to the current League Office."),
+                        image: None,
+                    },
+                )
+                .await
+            {
+                Ok(()) | Err(EditFailure::Missing) => {
+                    if self.db(move |db| db.forget_review_post(id)).await.is_err() {
+                        return self.storage_failed(id).await;
+                    }
+                    post = None;
+                }
+                Err(EditFailure::Unavailable) => {
+                    return self
+                        .problem(id, ReviewProblem::OldOfficeCleanupFailed)
+                        .await;
+                }
+            }
+        }
         let mut existing = post.is_some();
         loop {
             if post.is_none() {
-                if !self.transport.verify_office().await {
+                if !self.verify_office().await {
                     return self.problem(id, ReviewProblem::OfficeUnverified).await;
                 }
-                let Some(created) = self.transport.create_placeholder().await else {
+                let Some(created) = self.create_placeholder().await else {
                     return self.problem(id, ReviewProblem::CreateFailed).await;
                 };
                 if created.channel_id != self.office_id.get() || created.message_id == 0 {
@@ -289,7 +377,7 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
             {
                 return self.storage_failed(id).await;
             }
-            if !self.transport.verify_office().await {
+            if !self.verify_office().await {
                 return self.problem(id, ReviewProblem::OfficeUnverified).await;
             }
             let change = ReviewEdit {
@@ -299,7 +387,7 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
                 ),
                 image: Some(image),
             };
-            match self.transport.edit(target, change).await {
+            match self.edit(target, change).await {
                 Ok(()) => {
                     return if self
                         .db(move |db| db.mark_review_rendered(id, ReviewStatus::Pending))
