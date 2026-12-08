@@ -371,6 +371,131 @@ async fn office_commands_write_only_when_authorized_and_valid() -> anyhow::Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn office_approvals_require_current_staff_and_a_positive_count() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    let team = find_team("oregon").expect("Oregon");
+    league.assign(team, 201)?;
+    let assignment = league
+        .current_assignment_for(team, 201)?
+        .expect("assignment");
+    league.accept_submission(
+        team,
+        assignment,
+        201,
+        301,
+        &SubmissionImage { bytes: vec![1] },
+    )?;
+    let initial_rows = submission_rows(&path)?;
+    let store = Arc::new(Mutex::new(league));
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let ids = ids();
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ids.office_channel_id,
+    };
+    let roles = [ids.admin_role_id];
+    let administrator_only = [RoleId::new(131)];
+    let old_office = ChannelId::new(121);
+    let staff = StaffContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.office_channel_id,
+        channel: Some((ids.office_channel_id, ChannelType::Text)),
+        role_ids: Some(&roles),
+    };
+    let call = |context, action| {
+        execute_staff(&ids, context, action, &delivery, |_, _| async {
+            panic!("approvals must not look up a target member")
+        })
+    };
+    let show = StaffAction::Approvals { count: None };
+    let set = |count| StaffAction::Approvals { count: Some(count) };
+
+    assert_eq!(call(staff, show).await?.message(), "Approval Threshold: 1.");
+    for count in [4_294_967_296_i64, 2, 2] {
+        assert_eq!(
+            call(staff, set(count)).await?,
+            StaffReply::ApprovalThreshold(count)
+        );
+        assert_eq!(
+            call(staff, show).await?,
+            StaffReply::ApprovalThreshold(count)
+        );
+    }
+    for context in [
+        StaffContext {
+            guild_id: None,
+            ..staff
+        },
+        StaffContext {
+            guild_id: Some(GuildId::new(101)),
+            ..staff
+        },
+        StaffContext {
+            role_ids: None,
+            ..staff
+        },
+        StaffContext {
+            role_ids: Some(&[]),
+            ..staff
+        },
+        StaffContext {
+            role_ids: Some(&administrator_only),
+            ..staff
+        },
+        StaffContext {
+            channel_id: ids.bot_channel_id,
+            ..staff
+        },
+        StaffContext {
+            channel_id: old_office,
+            channel: Some((old_office, ChannelType::Text)),
+            ..staff
+        },
+        StaffContext {
+            channel: Some((ids.office_channel_id, ChannelType::PublicThread)),
+            ..staff
+        },
+        StaffContext {
+            channel: None,
+            ..staff
+        },
+    ] {
+        assert_eq!(call(context, show).await?, StaffReply::Denied);
+        assert_eq!(call(context, set(1)).await?, StaffReply::Denied);
+    }
+    for count in [0, -1] {
+        assert_eq!(
+            call(staff, set(count)).await?,
+            StaffReply::InvalidApprovalThreshold
+        );
+    }
+    assert_eq!(call(staff, show).await?.message(), "Approval Threshold: 2.");
+
+    let db = rusqlite::Connection::open(&path)?;
+    db.execute_batch(
+        "CREATE TRIGGER reject_threshold_update BEFORE UPDATE OF approval_threshold ON league_settings
+         BEGIN SELECT RAISE(ABORT, 'test write failure'); END;",
+    )?;
+    assert!(call(staff, set(3)).await.is_err());
+    assert_eq!(call(staff, show).await?, StaffReply::ApprovalThreshold(2));
+    assert_eq!(submission_rows(&path)?, initial_rows);
+    assert_eq!(
+        (
+            *fake.creates.lock().unwrap(),
+            *fake.edit_calls.lock().unwrap(),
+            *fake.verify_calls.lock().unwrap()
+        ),
+        (0, 0, 0)
+    );
+    Ok(())
+}
+
 #[test]
 fn guild_command_exposes_assignment_and_pending_review() -> anyhow::Result<()> {
     let command = serde_json::to_value(league_command())?;
@@ -378,7 +503,7 @@ fn guild_command_exposes_assignment_and_pending_review() -> anyhow::Result<()> {
     let options = command["options"]
         .as_array()
         .expect("league has subcommands");
-    assert_eq!(options.len(), 3);
+    assert_eq!(options.len(), 4);
     for (option, command, count) in [(&options[0], "assign", 2), (&options[1], "unassign", 1)] {
         assert_eq!(option["name"], command);
         assert_eq!(option["type"], 1);
@@ -430,6 +555,40 @@ fn guild_command_exposes_assignment_and_pending_review() -> anyhow::Result<()> {
         options[0].value = CommandDataOptionValue::User(UserId::new(201));
     }
     assert!(staff_action(&invalid).is_none());
+
+    let approvals = &options[3];
+    assert_eq!(approvals["name"], "approvals");
+    assert_eq!(approvals["type"], 1);
+    assert_eq!(approvals["options"].as_array().map(Vec::len), Some(1));
+    let count = &approvals["options"][0];
+    assert_eq!(count["name"], "count");
+    assert_eq!(count["type"], 4);
+    assert_eq!(count["required"], false);
+    assert_eq!(count["min_value"], 1);
+    assert_eq!(count["autocomplete"], false);
+    let approvals_data = |options: serde_json::Value| -> serde_json::Result<CommandData> {
+        serde_json::from_value(json!({
+            "id": "1", "name": "league", "type": 1,
+            "options": [{"name": "approvals", "type": 1, "options": options}]
+        }))
+    };
+    assert!(matches!(
+        staff_action(&approvals_data(json!([]))?),
+        Some(StaffAction::Approvals { count: None })
+    ));
+    let two = json!({"name": "count", "type": 4, "value": 2});
+    assert!(matches!(
+        staff_action(&approvals_data(json!([two.clone()]))?),
+        Some(StaffAction::Approvals { count: Some(2) })
+    ));
+    for invalid in [
+        json!([{"name": "count", "type": 3, "value": "2"}]),
+        json!([{"name": "count", "type": 10, "value": 1.5}]),
+        json!([{"name": "team", "type": 4, "value": 2}]),
+        json!([two.clone(), two]),
+    ] {
+        assert!(staff_action(&approvals_data(invalid)?).is_none());
+    }
     Ok(())
 }
 

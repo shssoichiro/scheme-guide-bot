@@ -209,6 +209,9 @@ struct StaffContext<'a> {
 
 #[derive(Clone, Copy)]
 enum StaffAction<'a> {
+    Approvals {
+        count: Option<i64>,
+    },
     Review {
         team_key: Option<&'a str>,
     },
@@ -229,6 +232,8 @@ enum MemberStatus {
 
 #[derive(Debug, PartialEq, Eq)]
 enum StaffReply {
+    ApprovalThreshold(i64),
+    InvalidApprovalThreshold,
     Review(Vec<String>),
     Denied,
     UnknownTeam,
@@ -271,6 +276,19 @@ where
     if !permits_staff(ids, ctx) {
         return Ok(StaffReply::Denied);
     }
+    if let StaffAction::Approvals { count } = action {
+        let count = match count {
+            None => reviews.db(|league| league.approval_threshold()).await?,
+            Some(count) if count <= 0 => return Ok(StaffReply::InvalidApprovalThreshold),
+            Some(count) => {
+                reviews
+                    .db(move |league| league.set_approval_threshold(count))
+                    .await?;
+                count
+            }
+        };
+        return Ok(StaffReply::ApprovalThreshold(count));
+    }
     if let StaffAction::Review { team_key } = action {
         if let Some(key) = team_key {
             let Some(team) = find_team(key) else {
@@ -304,7 +322,9 @@ where
     }
     let team_key = match action {
         StaffAction::Assign { team_key, .. } | StaffAction::Unassign { team_key } => team_key,
-        StaffAction::Review { .. } => unreachable!("review returned above"),
+        StaffAction::Approvals { .. } | StaffAction::Review { .. } => {
+            unreachable!("non-assignment command returned above")
+        }
     };
     let Some(team) = find_team(team_key) else {
         return Ok(StaffReply::UnknownTeam);
@@ -344,7 +364,7 @@ pub(crate) fn league_command() -> CreateCommand {
             .set_autocomplete(true)
     };
     CreateCommand::new("league")
-        .description("Manage Team Assignments in the League Office")
+        .description("Manage the League in the League Office")
         .add_option(
             CreateCommandOption::new(CommandOptionType::SubCommand, "assign", "Assign a Team")
                 .add_sub_option(team())
@@ -373,6 +393,22 @@ pub(crate) fn league_command() -> CreateCommand {
             )
             .add_sub_option(team().required(false)),
         )
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "approvals",
+                "Show or change the Approval Threshold for future uploads",
+            )
+            .add_sub_option(
+                CreateCommandOption::new(
+                    CommandOptionType::Integer,
+                    "count",
+                    "Number of approvals required",
+                )
+                .required(false)
+                .min_int_value(1),
+            ),
+        )
 }
 
 fn league_options(data: &CommandData) -> Option<(&str, &[CommandDataOption])> {
@@ -381,7 +417,7 @@ fn league_options(data: &CommandData) -> Option<(&str, &[CommandDataOption])> {
     };
     match (&*subcommand.name, &subcommand.value) {
         (
-            name @ ("assign" | "unassign" | "review"),
+            name @ ("assign" | "unassign" | "review" | "approvals"),
             CommandDataOptionValue::SubCommand(options),
         ) => Some((name, options)),
         _ => None,
@@ -390,6 +426,21 @@ fn league_options(data: &CommandData) -> Option<(&str, &[CommandDataOption])> {
 
 fn staff_action(data: &CommandData) -> Option<StaffAction<'_>> {
     let (subcommand, options) = league_options(data)?;
+    if subcommand == "approvals" {
+        return match options {
+            [] => Some(StaffAction::Approvals { count: None }),
+            [
+                CommandDataOption {
+                    name,
+                    value: CommandDataOptionValue::Integer(count),
+                    ..
+                },
+            ] if name == "count" => Some(StaffAction::Approvals {
+                count: Some(*count),
+            }),
+            _ => None,
+        };
+    }
     if subcommand == "review" {
         return match options {
             [] => Some(StaffAction::Review { team_key: None }),
@@ -527,10 +578,12 @@ async fn member_status(http: &Http, guild_id: GuildId, user_id: UserId) -> Membe
 }
 
 impl StaffReply {
-    fn message(&self) -> &'static str {
+    fn message(&self) -> String {
         match self {
+            Self::ApprovalThreshold(count) => return format!("Approval Threshold: {count}."),
+            Self::InvalidApprovalThreshold => "Approval Threshold must be a positive whole number.",
             Self::Review(_) => "Pending Scheme Submissions",
-            Self::Denied => "Only League Admins can manage Team Assignments in the League Office.",
+            Self::Denied => "Only League Admins can use this command in the League Office.",
             Self::UnknownTeam => "Unknown Team. Choose a Team from autocomplete.",
             Self::NotCurrentHuman => "Choose a current human member of this server.",
             Self::MemberLookupUnavailable => "Couldn't verify server membership. Try again.",
@@ -550,6 +603,7 @@ impl StaffReply {
                 "This Team is already unassigned."
             }
         }
+        .to_owned()
     }
 }
 
@@ -661,7 +715,7 @@ impl Handler {
         let immediate = if !permits_staff(&self.ids, staff) {
             Some(StaffReply::Denied.message())
         } else if action.is_none() {
-            Some("Invalid Team Assignment command.")
+            Some("Invalid League Office command.".to_owned())
         } else {
             None
         };
@@ -680,7 +734,6 @@ impl Handler {
         }
         let Some(action) = action else { return Ok(()) };
         interaction.defer_ephemeral(http).await?;
-        let is_review = matches!(action, StaffAction::Review { .. });
         let transport = DiscordReviewTransport {
             http,
             preview_http: &self.preview_http,
@@ -702,15 +755,21 @@ impl Handler {
                 if reply == StaffReply::MemberLookupUnavailable {
                     tracing::warn!("Discord member lookup unavailable");
                 }
-                vec![reply.message().to_owned()]
+                vec![reply.message()]
             }
             Err(_) => {
                 tracing::error!("League Office database operation failed");
                 vec![
-                    if is_review {
-                        "Couldn't list pending Scheme Submissions. Try again."
-                    } else {
-                        "Couldn't save the Team Assignment change. Try again."
+                    match action {
+                        StaffAction::Approvals { .. } => {
+                            "Couldn't access the Approval Threshold. Try again."
+                        }
+                        StaffAction::Review { .. } => {
+                            "Couldn't list pending Scheme Submissions. Try again."
+                        }
+                        StaffAction::Assign { .. } | StaffAction::Unassign { .. } => {
+                            "Couldn't save the Team Assignment change. Try again."
+                        }
                     }
                     .to_owned(),
                 ]
@@ -771,7 +830,10 @@ impl EventHandler for Handler {
         let result = if is_autocomplete {
             let mut response = CreateAutocompleteResponse::new();
             if interaction.data.name == "league"
-                && league_options(&interaction.data).is_some()
+                && matches!(
+                    league_options(&interaction.data),
+                    Some(("assign" | "unassign" | "review", _))
+                )
                 && let Some(option) = interaction.data.autocomplete()
                 && option.name == "team"
                 && option.kind == CommandOptionType::String

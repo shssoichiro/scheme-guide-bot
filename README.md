@@ -91,6 +91,12 @@ that Team's posts. Recovery preserves existing review progress; this version
 does not support approval or rejection actions. If recovery reports deferred
 posts, run it again.
 
+In the League Office, use `/league approvals` to see the current Approval
+Threshold. It defaults to `1`. To change it, use `/league approvals count:2`,
+replacing `2` with any positive whole number Discord accepts. The setting
+survives restarts. Only newly accepted uploads, including replacements, use the
+new threshold. Pending reviews keep their saved threshold and votes.
+
 When moving the Office, keep both Offices private and retain the bot's edit
 access to the old Office until Team recovery confirms the old previews have
 been removed. Only then repurpose the old channel. A text-only placeholder left
