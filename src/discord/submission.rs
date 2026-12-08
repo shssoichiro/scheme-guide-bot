@@ -71,19 +71,20 @@ impl SubmitReply {
 }
 
 pub(crate) fn scheme_command() -> CreateCommand {
+    let team = || {
+        CreateCommandOption::new(CommandOptionType::String, "team", "Dynasty Team")
+            .required(true)
+            .set_autocomplete(true)
+    };
     CreateCommand::new("scheme")
-        .description("Submit a Scheme Card")
+        .description("Submit or view a Scheme Card")
         .add_option(
             CreateCommandOption::new(
                 CommandOptionType::SubCommand,
                 "submit",
                 "Submit a Scheme Card",
             )
-            .add_sub_option(
-                CreateCommandOption::new(CommandOptionType::String, "team", "Dynasty Team")
-                    .required(true)
-                    .set_autocomplete(true),
-            )
+            .add_sub_option(team())
             .add_sub_option(
                 CreateCommandOption::new(
                     CommandOptionType::Attachment,
@@ -93,18 +94,34 @@ pub(crate) fn scheme_command() -> CreateCommand {
                 .required(true),
             ),
         )
+        .add_option(
+            CreateCommandOption::new(
+                CommandOptionType::SubCommand,
+                "view",
+                "View an Active Scheme Card",
+            )
+            .add_sub_option(team()),
+        )
 }
 
-pub(super) fn submit_options(data: &CommandData) -> Option<&[CommandDataOption]> {
+pub(super) fn scheme_options(data: &CommandData) -> Option<(&str, &[CommandDataOption])> {
     let [command] = data.options.as_slice() else {
         return None;
     };
     match (&*command.name, &command.value) {
-        ("submit", CommandDataOptionValue::SubCommand(options)) => Some(options),
+        (name @ ("submit" | "view"), CommandDataOptionValue::SubCommand(options)) => {
+            Some((name, options))
+        }
         _ => None,
     }
 }
 
+pub(super) fn submit_options(data: &CommandData) -> Option<&[CommandDataOption]> {
+    match scheme_options(data)? {
+        ("submit", options) => Some(options),
+        _ => None,
+    }
+}
 pub(super) fn submit_action(data: &CommandData) -> Option<SubmitAction<'_>> {
     let options = submit_options(data)?;
     if options.len() != 2 || data.resolved.attachments.len() != 1 {

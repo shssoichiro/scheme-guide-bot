@@ -17,7 +17,7 @@ use serenity::{
 };
 
 use super::{
-    DiscordIds, Handler, StaffContext, attachment::scheme_card_attachment, check_office,
+    DiscordIds, Handler, StaffContext, attachment::scheme_card_attachment, check_office, league_db,
     permits_staff, private_message,
 };
 use crate::{
@@ -184,6 +184,7 @@ impl Handler {
 pub(super) enum EditFailure {
     Missing,
     Unavailable,
+    Unconfirmed,
 }
 
 #[async_trait]
@@ -283,7 +284,6 @@ impl ReviewTransport for DiscordReviewTransport<'_> {
     }
 
     async fn edit(&self, post: ReviewPost, change: ReviewEdit) -> Result<(), EditFailure> {
-        // A timeout is ambiguous: Discord may have applied the edit.
         let http = if change.image.is_some() {
             self.preview_http
         } else {
@@ -306,7 +306,14 @@ impl ReviewTransport for DiscordReviewTransport<'_> {
                 {
                     EditFailure::Missing
                 }
-                _ => EditFailure::Unavailable,
+                serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+                    if response.status_code.is_client_error()
+                        && response.status_code != reqwest::StatusCode::REQUEST_TIMEOUT =>
+                {
+                    EditFailure::Unavailable
+                }
+                // Transport failures and server errors may follow a successful edit.
+                _ => EditFailure::Unconfirmed,
             })
     }
 }
@@ -348,7 +355,7 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
     async fn edit(&self, post: ReviewPost, change: ReviewEdit) -> Result<(), EditFailure> {
         tokio::time::timeout(Duration::from_secs(5), self.transport.edit(post, change))
             .await
-            .unwrap_or(Err(EditFailure::Unavailable))
+            .unwrap_or(Err(EditFailure::Unconfirmed))
     }
 
     pub(super) async fn recover_team(
@@ -380,14 +387,7 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
         &self,
         work: impl FnOnce(&mut League) -> rusqlite::Result<R> + Send + 'static,
     ) -> anyhow::Result<R> {
-        let league = Arc::clone(self.league);
-        tokio::task::spawn_blocking(move || {
-            let mut league = league
-                .lock()
-                .map_err(|_| anyhow!("League database lock poisoned"))?;
-            Ok(work(&mut league)?)
-        })
-        .await?
+        league_db(self.league, work).await
     }
 
     async fn problem(&self, id: i64, issue: ReviewProblem) -> DeliveryOutcome {
@@ -464,7 +464,11 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
                         .await
                         .is_ok()
                     {
-                        DeliveryOutcome::Updated
+                        if entry.problem == Some(ReviewProblem::EditUnconfirmed) {
+                            DeliveryOutcome::NeedsRecovery
+                        } else {
+                            DeliveryOutcome::Updated
+                        }
                     } else {
                         self.storage_failed(id).await
                     };
@@ -476,32 +480,44 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
                         self.storage_failed(id).await
                     };
                 }
-                Err(EditFailure::Unavailable) => {
+                Err(EditFailure::Unavailable | EditFailure::Unconfirmed) => {
                     return self.problem(id, ReviewProblem::EditFailed).await;
                 }
             }
         }
 
         let mut post = entry.post;
+        let mut prior_uncertain = entry.problem == Some(ReviewProblem::EditUnconfirmed);
         if let Some(old) = post.filter(|post| post.channel_id != self.office_id.get()) {
+            let content = if prior_uncertain {
+                format!(
+                    "{team} — Review Post needs cleanup before it can move to the current League Office."
+                )
+            } else {
+                format!("{team} — Review moved to the current League Office.")
+            };
             match self
                 .edit(
                     old,
                     ReviewEdit {
-                        content: format!("{team} — Review moved to the current League Office."),
+                        content,
                         image: None,
                         approve_submission_id: None,
                     },
                 )
                 .await
             {
+                Ok(()) if prior_uncertain => {
+                    return DeliveryOutcome::NeedsRecovery;
+                }
                 Ok(()) | Err(EditFailure::Missing) => {
                     if self.db(move |db| db.forget_review_post(id)).await.is_err() {
                         return self.storage_failed(id).await;
                     }
                     post = None;
+                    prior_uncertain = false;
                 }
-                Err(EditFailure::Unavailable) => {
+                Err(EditFailure::Unavailable | EditFailure::Unconfirmed) => {
                     return self
                         .problem(id, ReviewProblem::OldOfficeCleanupFailed)
                         .await;
@@ -543,7 +559,22 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
                 return self.storage_failed(id).await;
             }
             if !self.verify_office().await {
-                return self.problem(id, ReviewProblem::OfficeUnverified).await;
+                return if self
+                    .db(move |db| {
+                        db.finish_review_attempt(
+                            id,
+                            prior_uncertain,
+                            false,
+                            Some(ReviewProblem::OfficeUnverified),
+                        )
+                    })
+                    .await
+                    .is_ok()
+                {
+                    DeliveryOutcome::NeedsRecovery
+                } else {
+                    self.storage_failed(id).await
+                };
             }
             let change = ReviewEdit {
                 content: format!(
@@ -556,18 +587,38 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
             match self.edit(target, change).await {
                 Ok(()) => {
                     return if self
-                        .db(move |db| db.mark_review_rendered(id, ReviewStatus::Pending))
+                        .db(move |db| db.finish_review_attempt(id, prior_uncertain, true, None))
                         .await
                         .is_ok()
                     {
-                        DeliveryOutcome::Updated
+                        if prior_uncertain {
+                            DeliveryOutcome::NeedsRecovery
+                        } else {
+                            DeliveryOutcome::Updated
+                        }
                     } else {
                         self.storage_failed(id).await
                     };
                 }
                 Err(EditFailure::Unavailable) => {
-                    return self.problem(id, ReviewProblem::EditFailed).await;
+                    return if self
+                        .db(move |db| {
+                            db.finish_review_attempt(
+                                id,
+                                prior_uncertain,
+                                false,
+                                Some(ReviewProblem::EditFailed),
+                            )
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        DeliveryOutcome::NeedsRecovery
+                    } else {
+                        self.storage_failed(id).await
+                    };
                 }
+                Err(EditFailure::Unconfirmed) => return DeliveryOutcome::NeedsRecovery,
                 Err(EditFailure::Missing) => {
                     if self.db(move |db| db.forget_review_post(id)).await.is_err() {
                         return self.storage_failed(id).await;
@@ -576,6 +627,7 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
                         return self.problem(id, ReviewProblem::EditFailed).await;
                     }
                     post = None;
+                    prior_uncertain = false;
                 }
             }
         }

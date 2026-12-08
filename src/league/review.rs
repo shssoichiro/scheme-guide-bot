@@ -74,13 +74,6 @@ pub(crate) enum ApprovalOutcome {
     Approved,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "active card lookup handler is added in a later task"
-    )
-)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ActiveSchemeCard {
     Unassigned,
@@ -220,13 +213,6 @@ impl League {
     }
 
     /// Resolve the latest approved image for the current assignment, if any.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "active card lookup handler is added in a later task"
-        )
-    )]
     pub(crate) fn active_scheme_card(&self, team: &Team) -> rusqlite::Result<ActiveSchemeCard> {
         self.connection
             .query_row(
@@ -345,7 +331,7 @@ impl League {
         id: i64,
         status: ReviewStatus,
     ) -> rusqlite::Result<()> {
-        let count = self.connection.execute("UPDATE review_delivery SET rendered_status = ?2, problem = NULL WHERE submission_id = ?1 AND channel_id IS NOT NULL", params![id, status.as_str()])?;
+        let count = self.connection.execute("UPDATE review_delivery SET rendered_status = ?2, problem = CASE WHEN problem = 'edit_unconfirmed' THEN problem ELSE NULL END WHERE submission_id = ?1 AND channel_id IS NOT NULL", params![id, status.as_str()])?;
         if count != 1 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
@@ -357,7 +343,27 @@ impl League {
         id: i64,
         problem: ReviewProblem,
     ) -> rusqlite::Result<()> {
-        self.connection.execute("INSERT INTO review_delivery (submission_id, problem) VALUES (?1, ?2) ON CONFLICT(submission_id) DO UPDATE SET problem = excluded.problem", params![id, problem.as_str()])?;
+        self.connection.execute("INSERT INTO review_delivery (submission_id, problem) VALUES (?1, ?2) ON CONFLICT(submission_id) DO UPDATE SET problem = CASE WHEN problem = 'edit_unconfirmed' THEN problem ELSE excluded.problem END", params![id, problem.as_str()])?;
+        Ok(())
+    }
+
+    // Only the attempt that installed a fresh marker may resolve it.
+    pub(crate) fn finish_review_attempt(
+        &self,
+        id: i64,
+        prior_uncertain: bool,
+        rendered: bool,
+        problem: Option<ReviewProblem>,
+    ) -> rusqlite::Result<()> {
+        let count = self.connection.execute(
+            "UPDATE review_delivery SET rendered_status = CASE WHEN ?2 THEN 'pending' ELSE rendered_status END,
+             problem = CASE WHEN ?3 THEN 'edit_unconfirmed' ELSE ?4 END
+             WHERE submission_id = ?1 AND channel_id IS NOT NULL",
+            params![id, rendered, prior_uncertain, problem.map(ReviewProblem::as_str)],
+        )?;
+        if count != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         Ok(())
     }
 }

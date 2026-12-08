@@ -55,14 +55,19 @@ fn approval_click_requires_current_office_and_role() -> anyhow::Result<()> {
     for (key, value) in [
         ("guild_id", serde_json::json!("101")),
         ("guild_id", serde_json::Value::Null),
-        ("channel_id", serde_json::json!("110")),
-        ("channel_id", serde_json::json!("121")),
         ("channel", serde_json::json!({"id":"120","type":11})),
         ("channel", serde_json::Value::Null),
         ("member", serde_json::Value::Null),
     ] {
         let mut payload = valid.clone();
         payload[key] = value;
+        invalid.push(payload);
+    }
+    for channel in ["110", "121"] {
+        let mut payload = valid.clone();
+        payload["channel_id"] = serde_json::json!(channel);
+        payload["channel"]["id"] = serde_json::json!(channel);
+        payload["message"]["channel_id"] = serde_json::json!(channel);
         invalid.push(payload);
     }
     let mut payload = valid.clone();
@@ -320,6 +325,102 @@ async fn image_patch_rate_limit_returns_unavailable_without_retry() -> anyhow::R
     Ok(())
 }
 
+#[tokio::test]
+async fn image_patch_with_unusable_success_response_is_unconfirmed() -> anyhow::Result<()> {
+    assert_eq!(
+        image_patch_response("200 OK", "{}").await?,
+        Err(EditFailure::Unconfirmed)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn image_patch_with_gateway_timeout_is_unconfirmed() -> anyhow::Result<()> {
+    assert_eq!(
+        image_patch_response(
+            "504 Gateway Timeout",
+            r#"{"message":"Gateway Timeout","code":0}"#
+        )
+        .await?,
+        Err(EditFailure::Unconfirmed)
+    );
+    Ok(())
+}
+
+async fn image_patch_response(
+    status: &'static str,
+    body: &'static str,
+) -> anyhow::Result<Result<(), EditFailure>> {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut request = Vec::new();
+        let end = loop {
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0);
+            request.extend_from_slice(&buf[..n]);
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let length: usize = std::str::from_utf8(&request[..end])
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse().unwrap())
+            })
+            .unwrap();
+        while request.len() < end + length {
+            let mut buf = [0; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            assert!(n > 0);
+            request.extend_from_slice(&buf[..n]);
+        }
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        )
+        .unwrap();
+    });
+    let mut http = preview_http("test-token", reqwest::Client::builder().no_proxy())?;
+    http.proxy = Some(format!("http://{address}"));
+    let ids = approval_ids();
+    let transport = DiscordReviewTransport {
+        http: &http,
+        preview_http: &http,
+        ids: &ids,
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        transport.edit(
+            ReviewPost {
+                channel_id: 120,
+                message_id: 999,
+            },
+            ReviewEdit {
+                content: "preview".into(),
+                image: Some(StoredImage {
+                    bytes: vec![1],
+                    format: StoredImageFormat::Png,
+                }),
+                approve_submission_id: Some(1),
+            },
+        ),
+    )
+    .await?;
+    server.join().unwrap();
+    Ok(result)
+}
+
 #[derive(Default)]
 pub(crate) struct Fake {
     pub(crate) posts: Mutex<HashMap<u64, ReviewEdit>>,
@@ -333,6 +434,8 @@ pub(crate) struct Fake {
     pub(crate) edit_calls: Mutex<usize>,
     pub(crate) channel_id: Mutex<Option<u64>>,
     pub(crate) pause_preview: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
+    late_preview: Mutex<Option<ReviewEdit>>,
+    delay_preview: Mutex<bool>,
 }
 
 #[async_trait]
@@ -361,6 +464,10 @@ impl ReviewTransport for Fake {
     }
     async fn edit(&self, post: ReviewPost, change: ReviewEdit) -> Result<(), EditFailure> {
         *self.edit_calls.lock().unwrap() += 1;
+        if change.image.is_some() && std::mem::take(&mut *self.delay_preview.lock().unwrap()) {
+            *self.late_preview.lock().unwrap() = Some(change);
+            return std::future::pending().await;
+        }
         let pause = if change.image.is_some() {
             self.pause_preview.lock().unwrap().take()
         } else {
@@ -400,6 +507,150 @@ impl ReviewTransport for Fake {
         posts.insert(post.message_id, change);
         Ok(())
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_preview_after_approval_remains_recoverable_after_reopen() -> anyhow::Result<()> {
+    use crate::league::review::ActiveSchemeCard;
+    let (dir, league, id) = fixture()?;
+    let fake = Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &league,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    *fake.delay_preview.lock().unwrap() = true;
+    assert_eq!(
+        delivery.project_locked(id, &gate.lock().await).await,
+        DeliveryOutcome::NeedsRecovery
+    );
+    let post = league
+        .lock()
+        .unwrap()
+        .review_entry(id)?
+        .unwrap()
+        .post
+        .unwrap();
+    let click = ApprovalClick {
+        submission_id: id,
+        post,
+        reviewer_id: 203,
+    };
+    assert_eq!(
+        execute_approve(click, &delivery).await?.outcome,
+        ApprovalOutcome::Approved
+    );
+    assert!(fake.posts.lock().unwrap()[&post.message_id].image.is_none());
+    let late = fake.late_preview.lock().unwrap().take().unwrap();
+    fake.posts.lock().unwrap().insert(post.message_id, late);
+    assert_eq!(
+        execute_approve(click, &delivery).await?.outcome,
+        ApprovalOutcome::ClosedOrStale
+    );
+    drop(delivery);
+    drop(league);
+    let league = Arc::new(Mutex::new(League::open(
+        &dir.path().join("league.sqlite3"),
+        100,
+    )?));
+    let delivery = ReviewDelivery {
+        league: &league,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    let team = find_team("oregon").unwrap();
+    assert_eq!(league.lock().unwrap().review_queue(Some(team))?.len(), 1);
+    delivery.recover_team(team).await?;
+    let posts = fake.posts.lock().unwrap();
+    assert!(posts[&post.message_id].image.is_none());
+    assert_eq!(posts[&post.message_id].approve_submission_id, None);
+    drop(posts);
+    assert_eq!(
+        league.lock().unwrap().review_entry(id)?.unwrap().problem,
+        Some(ReviewProblem::EditUnconfirmed)
+    );
+    assert_eq!(
+        league.lock().unwrap().active_scheme_card(team)?,
+        ActiveSchemeCard::Available(StoredImage {
+            bytes: vec![1, 2, 3],
+            format: StoredImageFormat::Png
+        })
+    );
+    assert_eq!(*fake.creates.lock().unwrap(), 1);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn uncertain_preview_survives_pending_retry_and_office_move_until_missing()
+-> anyhow::Result<()> {
+    let (_dir, league, id) = fixture()?;
+    let fake = Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &league,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    *fake.delay_preview.lock().unwrap() = true;
+    assert_eq!(
+        delivery.project_locked(id, &gate.lock().await).await,
+        DeliveryOutcome::NeedsRecovery
+    );
+    let post = league
+        .lock()
+        .unwrap()
+        .review_entry(id)?
+        .unwrap()
+        .post
+        .unwrap();
+    assert_eq!(
+        delivery.project_locked(id, &gate.lock().await).await,
+        DeliveryOutcome::NeedsRecovery
+    );
+    assert_eq!(
+        league.lock().unwrap().review_entry(id)?.unwrap().problem,
+        Some(ReviewProblem::EditUnconfirmed)
+    );
+    *fake.verifies.lock().unwrap() = vec![false].into();
+    assert_eq!(
+        delivery.project_locked(id, &gate.lock().await).await,
+        DeliveryOutcome::NeedsRecovery
+    );
+    assert_eq!(
+        league.lock().unwrap().review_entry(id)?.unwrap().problem,
+        Some(ReviewProblem::EditUnconfirmed)
+    );
+    let moved = ReviewDelivery {
+        office_id: ChannelId::new(121),
+        ..delivery
+    };
+    *fake.channel_id.lock().unwrap() = Some(121);
+    assert_eq!(
+        moved.project_locked(id, &gate.lock().await).await,
+        DeliveryOutcome::NeedsRecovery
+    );
+    assert_eq!(
+        league.lock().unwrap().review_entry(id)?.unwrap().post,
+        Some(post)
+    );
+    assert_eq!(
+        fake.posts.lock().unwrap()[&post.message_id].content,
+        "Oregon — Review Post needs cleanup before it can move to the current League Office."
+    );
+    assert_eq!(*fake.creates.lock().unwrap(), 1);
+    fake.posts.lock().unwrap().remove(&post.message_id);
+    assert_eq!(
+        moved.project_locked(id, &gate.lock().await).await,
+        DeliveryOutcome::Updated
+    );
+    let entry = league.lock().unwrap().review_entry(id)?.unwrap();
+    assert_eq!(entry.post.unwrap().channel_id, 121);
+    assert_eq!(entry.problem, None);
+    Ok(())
 }
 
 pub(crate) fn fixture() -> anyhow::Result<(tempfile::TempDir, Arc<Mutex<League>>, i64)> {

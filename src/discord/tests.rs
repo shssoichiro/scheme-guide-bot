@@ -1,5 +1,8 @@
+use super::attachment::scheme_card_attachment;
+use super::lookup::*;
 use super::submission::*;
 use super::*;
+use crate::league::review::{StoredImage, StoredImageFormat};
 use crate::league::test_support::{assignment_rows, submission_rows};
 use crate::league::{SubmissionImage, UploadOutcome};
 use serde_json::json;
@@ -921,6 +924,338 @@ fn submit_data() -> CommandData {
     })).expect("command fixture")
 }
 
+fn view_data(options: serde_json::Value) -> CommandData {
+    serde_json::from_value(json!({
+        "id": "1", "name": "scheme", "type": 1,
+        "options": [{"name": "view", "type": 1, "options": options}]
+    }))
+    .expect("view fixture")
+}
+
+fn view_context(ids: &DiscordIds) -> ViewContext {
+    ViewContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.bot_channel_id,
+        channel: Some((ids.bot_channel_id, ChannelType::Text)),
+        has_member: true,
+    }
+}
+
+#[test]
+fn scheme_view_requires_one_team_and_preserves_submit() -> anyhow::Result<()> {
+    let command = serde_json::to_value(scheme_command())?;
+    let view = &command["options"][1];
+    assert_eq!(view["name"], "view");
+    assert_eq!(view["type"], 1);
+    assert_eq!(view["options"].as_array().map(Vec::len), Some(1));
+    let team = &view["options"][0];
+    assert_eq!(team["name"], "team");
+    assert_eq!(team["type"], 3);
+    assert_eq!(team["required"], true);
+    assert_eq!(team["autocomplete"], true);
+    let data = view_data(json!([{"name":"team","type":3,"value":"oregon"}]));
+    assert_eq!(view_team_key(&data), Some("oregon"));
+    assert!(submit_action(&data).is_none());
+    assert!(submit_action(&submit_data()).is_some());
+    for invalid in [
+        json!([]),
+        json!([{"name":"team","type":4,"value":1}]),
+        json!([{"name":"team","type":3,"value":"oregon"},{"name":"team","type":3,"value":"oregon"}]),
+        json!([{"name":"team","type":3,"value":"oregon"},{"name":"other","type":3,"value":"x"}]),
+        json!([{"name":"other","type":3,"value":"oregon"}]),
+    ] {
+        assert_eq!(view_team_key(&view_data(invalid)), None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lookup_requires_the_bot_text_channel_but_not_the_admin_role() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let league = Arc::new(Mutex::new(League::open(
+        &dir.path().join("league.sqlite3"),
+        100,
+    )?));
+    let ids = ids();
+    let ctx = view_context(&ids);
+    let focused = view_data(json!([{"name":"team","type":3,"value":"oregon","focused":true}]));
+    for denied in [
+        ViewContext {
+            guild_id: None,
+            ..ctx
+        },
+        ViewContext {
+            guild_id: Some(GuildId::new(101)),
+            ..ctx
+        },
+        ViewContext {
+            channel_id: ids.office_channel_id,
+            channel: Some((ids.office_channel_id, ChannelType::Text)),
+            ..ctx
+        },
+        ViewContext {
+            channel: Some((ids.bot_channel_id, ChannelType::PublicThread)),
+            ..ctx
+        },
+        ViewContext {
+            channel: Some((ChannelId::new(111), ChannelType::Text)),
+            ..ctx
+        },
+        ViewContext {
+            channel: None,
+            ..ctx
+        },
+        ViewContext {
+            has_member: false,
+            ..ctx
+        },
+    ] {
+        assert!(view_choices(&ids, denied, &focused).is_empty());
+        assert_eq!(
+            execute_view(&ids, denied, "oregon", &league).await?,
+            ViewReply::Denied
+        );
+    }
+    assert!(
+        view_choices(&ids, ctx, &focused)
+            .iter()
+            .any(|team| team.key == "oregon")
+    );
+    assert_eq!(
+        view_choices(
+            &ids,
+            ctx,
+            &view_data(json!([{"name":"team","type":3,"value":"" ,"focused":true}]))
+        )
+        .len(),
+        25
+    );
+    assert!(
+        view_choices(
+            &ids,
+            ctx,
+            &view_data(json!([{"name":"team","type":3,"value":"oregon"}]))
+        )
+        .is_empty()
+    );
+    for invalid in [
+        json!([]),
+        json!([{"name":"team","type":4,"value":"1","focused":true}]),
+        json!([{"name":"other","type":3,"value":"oregon","focused":true}]),
+        json!([{"name":"team","type":3,"value":"oregon","focused":true},{"name":"extra","type":3,"value":"x"}]),
+    ] {
+        assert!(view_choices(&ids, ctx, &view_data(invalid)).is_empty());
+    }
+    assert_eq!(
+        execute_view(&ids, ctx, "not-a-team", &league).await?,
+        ViewReply::UnknownTeam
+    );
+    assert_eq!(
+        execute_view(&ids, ctx, "oregon", &league).await?,
+        ViewReply::Unassigned("Oregon")
+    );
+    {
+        let mut db = league.lock().unwrap();
+        let team = find_team("oregon").unwrap();
+        db.assign(team, 201)?;
+        let assignment = db.current_assignment_for(team, 201)?.unwrap();
+        db.accept_submission(
+            team,
+            assignment,
+            201,
+            301,
+            &SubmissionImage { bytes: vec![1] },
+        )?;
+    }
+    assert_eq!(
+        execute_view(&ids, ctx, "oregon", &league).await?,
+        ViewReply::NoApprovedCard("Oregon")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lookup_returns_the_saved_attachment_and_distinct_empty_messages() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut db = League::open(&path, 100)?;
+    let team = find_team("oregon").unwrap();
+    db.assign(team, 201)?;
+    let assignment = db.current_assignment_for(team, 201)?.unwrap();
+    let jpeg = include_bytes!("../../tests/fixtures/static.jpg").as_slice();
+    rusqlite::Connection::open(&path)?.execute(
+        "INSERT INTO scheme_submissions (assignment_id, upload_interaction_id, approval_threshold, status, decision_at, image_format, image_bytes) VALUES (?1, '300', 1, 'approved', unixepoch(), 'jpeg', ?2)",
+        rusqlite::params![assignment, jpeg],
+    )?;
+    db.accept_submission(
+        team,
+        assignment,
+        201,
+        301,
+        &SubmissionImage { bytes: vec![1, 2] },
+    )?;
+    let league = Arc::new(Mutex::new(db));
+    let ids = ids();
+    let reply = execute_view(&ids, view_context(&ids), "oregon", &league).await?;
+    let ViewReply::Card { team_name, image } = &reply else {
+        panic!("expected active card");
+    };
+    assert_eq!(*team_name, "Oregon");
+    assert_eq!(image.bytes.as_slice(), jpeg);
+    assert_eq!(image.format, StoredImageFormat::Jpeg);
+    let payload = serde_json::to_value(reply.into_edit())?;
+    assert_eq!(payload["content"], "Oregon — Active Scheme Card");
+    assert_eq!(payload["attachments"][0]["filename"], "scheme-card.jpg");
+    assert_eq!(payload["allowed_mentions"]["parse"], json!([]));
+    let png = scheme_card_attachment(StoredImage {
+        format: StoredImageFormat::Png,
+        bytes: vec![1, 2],
+    });
+    assert_eq!(
+        (png.filename.as_str(), png.data.as_slice()),
+        ("scheme-card.png", &[1_u8, 2][..])
+    );
+    for (reply, content) in [
+        (ViewReply::Unassigned("Oregon"), "Oregon is unassigned."),
+        (
+            ViewReply::NoApprovedCard("Oregon"),
+            "Oregon is assigned but has no approved Scheme Card.",
+        ),
+    ] {
+        let payload = serde_json::to_value(reply.into_edit())?;
+        assert_eq!(payload["content"], content);
+        assert!(payload["attachments"].as_array().is_none_or(Vec::is_empty));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn view_defers_privately_and_clears_failed_attachment_on_original_response()
+-> anyhow::Result<()> {
+    use serenity::all::{CommandInteraction, Message};
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut db = League::open(&path, 100)?;
+    let team = find_team("oregon").unwrap();
+    db.assign(team, 201)?;
+    let assignment = db.current_assignment_for(team, 201)?.unwrap();
+    let jpeg = include_bytes!("../../tests/fixtures/static.jpg").as_slice();
+    rusqlite::Connection::open(&path)?.execute(
+        "INSERT INTO scheme_submissions (assignment_id, upload_interaction_id, approval_threshold, status, decision_at, image_format, image_bytes) VALUES (?1, '300', 1, 'approved', unixepoch(), 'jpeg', ?2)",
+        rusqlite::params![assignment, jpeg],
+    )?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+    let server = std::thread::spawn(move || -> anyhow::Result<Vec<Vec<u8>>> {
+        let mut requests = Vec::new();
+        for i in 0..3 {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(connection) => break connection,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            stream.set_nonblocking(false)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut data = Vec::new();
+            let header_end = loop {
+                let mut buf = [0; 4096];
+                let count = stream.read(&mut buf)?;
+                anyhow::ensure!(count > 0, "request ended before headers");
+                data.extend_from_slice(&buf[..count]);
+                if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break end + 4;
+                }
+            };
+            let headers = std::str::from_utf8(&data[..header_end])?;
+            let length: usize = headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse().unwrap())
+                })
+                .unwrap_or(0);
+            while data.len() < header_end + length {
+                let mut buf = [0; 4096];
+                let count = stream.read(&mut buf)?;
+                anyhow::ensure!(count > 0, "request ended before body");
+                data.extend_from_slice(&buf[..count]);
+            }
+            requests.push(data);
+            let (status, body) = match i {
+                0 => ("204 No Content", String::new()),
+                1 => (
+                    "400 Bad Request",
+                    r#"{"message":"failed","code":0}"#.to_owned(),
+                ),
+                _ => ("200 OK", serde_json::to_string(&Message::default())?),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
+        listener.set_nonblocking(true)?;
+        assert!(listener.accept().is_err(), "unexpected public fallback");
+        Ok(requests)
+    });
+    let mut http = review::preview_http("test-token", reqwest::Client::builder().no_proxy())?;
+    http.proxy = Some(format!("http://{address}"));
+    http.set_application_id(serenity::all::ApplicationId::new(401));
+    let handler = Handler::new(
+        ids(),
+        Arc::new(Mutex::new(db)),
+        review::preview_http("test-token", reqwest::Client::builder().no_proxy())?,
+    )?;
+    let interaction: CommandInteraction = serde_json::from_value(json!({
+        "id":"400", "application_id":"401", "data":view_data(json!([{"name":"team","type":3,"value":"oregon"}])),
+        "guild_id":"100", "channel_id":"110", "channel":{"id":"110","type":0},
+        "member":Member::default(), "token":"test", "version":1, "locale":"en-US",
+        "entitlements":[], "attachment_size_limit":1024
+    }))?;
+    let result =
+        tokio::time::timeout(Duration::from_secs(10), handler.view(&http, &interaction)).await?;
+    let requests = server.join().unwrap()?;
+    result?;
+    let parse = |bytes: &[u8]| {
+        let end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        (
+            String::from_utf8_lossy(&bytes[..end]).into_owned(),
+            bytes[end..].to_vec(),
+        )
+    };
+    let (first, body) = parse(&requests[0]);
+    assert!(first.starts_with("POST /api/v10/interactions/400/test/callback"));
+    let defer: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(defer["type"], 5);
+    assert_eq!(defer["data"]["flags"], 64);
+    let (attachment, body) = parse(&requests[1]);
+    let (fallback, body_fallback) = parse(&requests[2]);
+    assert!(attachment.starts_with("PATCH /api/v10/webhooks/401/test/messages/@original"));
+    assert!(body.windows(jpeg.len()).any(|part| part == jpeg));
+    assert!(fallback.starts_with("PATCH /api/v10/webhooks/401/test/messages/@original"));
+    let fallback: serde_json::Value = serde_json::from_slice(&body_fallback)?;
+    assert_eq!(fallback["attachments"], json!([]));
+    assert_eq!(
+        fallback["content"],
+        "Couldn't retrieve the Scheme Card. Try again."
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn stalled_preview_saves_submission_preserves_pointer_and_releases_gate() -> anyhow::Result<()>
 {
@@ -971,7 +1306,7 @@ async fn stalled_preview_saves_submission_preserves_pointer_and_releases_gate() 
     let entry = store.lock().unwrap().review_entry(id)?.unwrap();
     assert_eq!(entry.status, ReviewStatus::Pending);
     assert_eq!(entry.post.unwrap().message_id, 1000);
-    assert_eq!(entry.problem, Some(ReviewProblem::EditFailed));
+    assert_eq!(entry.problem, Some(ReviewProblem::EditUnconfirmed));
     assert!(gate.try_lock().is_ok());
     Ok(())
 }

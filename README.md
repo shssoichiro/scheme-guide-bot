@@ -58,7 +58,7 @@ A member may hold several Teams. Repeating the same assignment leaves it
 unchanged. To hand off an assigned Team, unassign it first. If a member leaves
 the server, their Team Assignments stay in place until a League Admin ends them.
 
-## Submit and list Scheme Cards
+## Submit, review, and view Scheme Cards
 
 In the bot channel, the Team's current assignee uses `/scheme submit team
 screenshot`, choosing the Team from autocomplete and attaching one screenshot.
@@ -87,15 +87,35 @@ unassignment turn the old post into a text-only outcome.
 In the League Office, a member with the League Admin role can use `/league
 review` to list pending submissions and delivery problems privately. The list
 contains no screenshots. Use `/league review team:Oregon` to recover or clean up
-that Team's posts. Recovery preserves existing review progress; this version
-does not support approval or rejection actions. If recovery reports deferred
-posts, run it again.
+that Team's posts. Recovery preserves existing review progress and adds the
+Approve button to older pending posts; startup does not update them. If recovery
+reports deferred posts, run it again.
+
+If a post remains listed as `Edit unconfirmed` or `Cleanup needed` after
+recovery, keep the Office private: a delayed Discord edit may restore it even
+after cleanup. Delete that Review
+Post, then run Team recovery again so the bot confirms it is gone. For a pending
+submission this creates a replacement; for a closed submission it does not.
 
 In the League Office, use `/league approvals` to see the current Approval
 Threshold. It defaults to `1`. To change it, use `/league approvals count:2`,
 replacing `2` with any positive whole number Discord accepts. The setting
 survives restarts. Only newly accepted uploads, including replacements, use the
 new threshold. Pending reviews keep their saved threshold and votes.
+
+League Admins other than the submitter can use **Approve** on the Review Post.
+Each eligible admin can vote once. Votes remain valid if an admin later loses
+the role, but that member cannot take new review actions. At the saved threshold,
+the card becomes active and the post becomes text-only. Discord Administrator
+permission alone does not authorize approval. Rejection is not supported.
+
+Any server member with access to the bot channel can use `/scheme view
+team:Oregon` there to receive the active screenshot privately. An unassigned
+Team and an assigned Team without an approved card have different replies.
+Pending cards do not replace the active card until approved. Lookup reads the
+database, so deleting the Review Post or restarting does not lose the card.
+Ending an assignment hides its active card, even if the same member is assigned
+again; approved history remains in the database.
 
 When moving the Office, keep both Offices private and retain the bot's edit
 access to the old Office until Team recovery confirms the old previews have
@@ -106,9 +126,13 @@ copies already seen or saved cannot be retracted. Keep the Office private.
 
 ## Smoke-test in a test server
 
-Use a disposable server, persistent test database, an assignee, a League Admin
-without **Administrator**, and an Administrator without the League Admin role.
-Do not use real Scheme Cards or production credentials.
+Use a disposable server, persistent test database, an assignee with the League
+Admin role distinct from Admins A and B, two League Admins without
+**Administrator**, a non-admin non-assignee, and an Administrator
+without the League Admin role. Do not use real Scheme Cards or production
+credentials. Use the setup permissions above, without granting the bot
+**Attach Files** in the bot channel. Verify private screenshot delivery before
+enabling the bot in the League server.
 
 1. Submit a fixture in the bot channel. Expect a private receipt and one Office
    post with Team, submitter, screenshot and `0/1 approvals`, without a ping.
@@ -128,6 +152,28 @@ Do not use real Scheme Cards or production credentials.
    the queue unchanged and the animation is stored as one still. Create enough
    pending submissions to span pages and confirm every private page is visible
    without pinging the listed members.
+5. Start with a fresh test database and assign Oregon. Set `/league approvals
+   count:2` and submit fixture A for Oregon. Verify the
+   Office post shows **Approve** and `0/2 approvals`. The submitter and the
+   Administrator without the League Admin role cannot vote. Admin A votes;
+   progress becomes `1/2` and a duplicate does not change it. Give A Discord
+   **Administrator** and remove A's League Admin role: A cannot take new review
+   actions. Admin B's
+   vote closes the post at `2/2`, removes preview and controls, and sends no
+   public decision message.
+6. As the non-admin non-assignee, use `/scheme view team:Oregon` in the bot
+   channel after each vote. Before closure expect assigned/no approved card;
+   afterward only the requester sees fixture A. Check an unassigned Team has a
+   different private reply, and the wrong server or channel, a thread and a DM
+   disclose nothing. Confirm a second member cannot see the screenshot response,
+   using only the setup permissions above.
+7. Restore A's League Admin role and remove the temporary **Administrator**
+   permission. Submit fixture B for Oregon as the assignee; A and B approve it.
+   Lookup returns A until B reaches its threshold,
+   then returns B. Delete B's closed Review Post and restart with the same
+   database. Lookup still returns B and recovery does not recreate the post.
+   Unassign and reassign Oregon to the same member: lookup reports unassigned,
+   then assigned/no approved card, while approved history remains.
 
 Back up the database before upgrading: older binaries refuse schema v3. Staff
 can recover earlier pending uploads on demand; startup does not repost history.

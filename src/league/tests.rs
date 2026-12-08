@@ -505,7 +505,12 @@ fn review_delivery_records_tracking_progress_and_problems() -> anyhow::Result<()
     league.mark_review_rendered(id, ReviewStatus::Pending)?;
     let entry = league.review_entry(id)?.expect("entry");
     assert_eq!(entry.rendered_status, Some(ReviewStatus::Pending));
-    assert_eq!(entry.problem, None);
+    assert_eq!(entry.problem, Some(ReviewProblem::EditUnconfirmed));
+    league.record_review_problem(id, ReviewProblem::StorageFailed)?;
+    assert_eq!(
+        league.review_entry(id)?.unwrap().problem,
+        Some(ReviewProblem::EditUnconfirmed)
+    );
     league.forget_review_post(id)?;
     assert_eq!(league.review_entry(id)?.expect("entry").post, None);
     assert!(

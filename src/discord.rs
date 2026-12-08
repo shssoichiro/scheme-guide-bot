@@ -1,4 +1,5 @@
 mod attachment;
+mod lookup;
 mod review;
 mod submission;
 #[cfg(test)]
@@ -27,11 +28,13 @@ use crate::{
         review::{ReviewEntry, ReviewProblem, ReviewStatus},
     },
 };
+use lookup::{ViewContext, view_choices};
 pub(crate) use review::preview_http;
 use review::{DeliveryOutcome, DiscordReviewTransport, ReviewDelivery, ReviewTransport};
 pub(crate) use submission::scheme_command;
 use submission::{
-    SubmitContext, execute_submit, permits_submit, submit_action, submit_choices, submit_options,
+    SubmitContext, execute_submit, permits_submit, scheme_options, submit_action, submit_choices,
+    submit_options,
 };
 
 #[derive(Clone, Copy)]
@@ -261,6 +264,20 @@ fn private_message(content: impl Into<String>) -> CreateInteractionResponse {
             .ephemeral(true)
             .allowed_mentions(CreateAllowedMentions::new()),
     )
+}
+
+async fn league_db<R: Send + 'static>(
+    league: &Arc<Mutex<League>>,
+    work: impl FnOnce(&mut League) -> rusqlite::Result<R> + Send + 'static,
+) -> anyhow::Result<R> {
+    let league = Arc::clone(league);
+    tokio::task::spawn_blocking(move || {
+        let mut league = league
+            .lock()
+            .map_err(|_| anyhow!("League database lock poisoned"))?;
+        Ok(work(&mut league)?)
+    })
+    .await?
 }
 
 fn staff_choices(ids: &DiscordIds, ctx: StaffContext<'_>, query: &str) -> Vec<&'static Team> {
@@ -869,11 +886,22 @@ impl EventHandler for Handler {
                     response = response.add_string_choice(team.name, team.key);
                 }
             }
+            if interaction.data.name == "scheme" {
+                for team in view_choices(
+                    &self.ids,
+                    ViewContext::from(&interaction),
+                    &interaction.data,
+                ) {
+                    response = response.add_string_choice(team.name, team.key);
+                }
+            }
             interaction
                 .create_response(http, CreateInteractionResponse::Autocomplete(response))
                 .await
         } else if interaction.data.name == "league" {
             self.command(http, &interaction, staff).await
+        } else if matches!(scheme_options(&interaction.data), Some(("view", _))) {
+            self.view(http, &interaction).await
         } else {
             self.submit(http, &interaction, submit).await
         };
