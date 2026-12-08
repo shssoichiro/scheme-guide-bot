@@ -103,6 +103,25 @@ impl League {
         Ok(Self { connection })
     }
 
+    pub(crate) fn approval_threshold(&self) -> rusqlite::Result<i64> {
+        self.connection.query_row(
+            "SELECT approval_threshold FROM league_settings WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    pub(crate) fn set_approval_threshold(&self, count: i64) -> rusqlite::Result<()> {
+        let updated = self.connection.execute(
+            "UPDATE league_settings SET approval_threshold = ?1 WHERE id = 1",
+            [count],
+        )?;
+        if updated != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
     pub(crate) fn assign(
         &mut self,
         team: &Team,

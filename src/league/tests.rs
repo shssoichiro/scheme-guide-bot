@@ -5,6 +5,111 @@ use std::{sync::Barrier, thread};
 use test_support::{assignment_rows, submission_rows};
 
 #[test]
+fn approval_threshold_survives_reopen_and_rejects_invalid_writes() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let league = League::open(&path, 100)?;
+    assert_eq!(league.approval_threshold()?, 1);
+    league.set_approval_threshold(2)?;
+    drop(league);
+
+    let league = League::open(&path, 100)?;
+    assert_eq!(league.approval_threshold()?, 2);
+    for count in [0, -1] {
+        let error = league
+            .set_approval_threshold(count)
+            .expect_err("nonpositive threshold");
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(ErrorCode::ConstraintViolation)
+        );
+        assert_eq!(league.approval_threshold()?, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn threshold_change_preserves_pending_progress_and_stamps_new_uploads() -> anyhow::Result<()> {
+    use super::review::ReviewStatus;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    let oregon = find_team("oregon").expect("Oregon");
+    let texas = find_team("texas").expect("Texas");
+    league.assign(oregon, 201)?;
+    league.assign(texas, 203)?;
+    let oregon_assignment = league
+        .current_assignment_for(oregon, 201)?
+        .expect("assignment");
+    let texas_assignment = league
+        .current_assignment_for(texas, 203)?
+        .expect("assignment");
+    let image = SubmissionImage { bytes: vec![1] };
+    league.set_approval_threshold(2)?;
+    let UploadOutcome::Accepted {
+        submission_id: old_id,
+        superseded_submission_id: None,
+    } = league.accept_submission(oregon, oregon_assignment, 201, 301, &image)?
+    else {
+        panic!("expected Oregon's first submission");
+    };
+    let db = Connection::open(&path)?;
+    db.execute(
+        "INSERT INTO submission_approvals (submission_id, admin_id) VALUES (?1, '202')",
+        [old_id],
+    )?;
+    let before = league.review_entry(old_id)?.expect("queued at 2");
+    assert_eq!(
+        (
+            before.status,
+            before.approval_count,
+            before.approval_threshold
+        ),
+        (ReviewStatus::Pending, 1, 2)
+    );
+    let rows = submission_rows(&path)?;
+
+    league.set_approval_threshold(1)?;
+    assert_eq!(league.approval_threshold()?, 1);
+    assert_eq!(league.review_entry(old_id)?, Some(before));
+    assert_eq!(
+        league.accept_submission(oregon, oregon_assignment, 201, 301, &image)?,
+        UploadOutcome::Replay
+    );
+    assert_eq!(submission_rows(&path)?, rows);
+
+    let UploadOutcome::Accepted {
+        submission_id: texas_id,
+        superseded_submission_id: None,
+    } = league.accept_submission(texas, texas_assignment, 203, 302, &image)?
+    else {
+        panic!("expected Texas's first submission");
+    };
+    let UploadOutcome::Accepted {
+        submission_id: replacement_id,
+        superseded_submission_id,
+    } = league.accept_submission(oregon, oregon_assignment, 201, 303, &image)?
+    else {
+        panic!("expected Oregon's replacement");
+    };
+    assert_eq!(superseded_submission_id, Some(old_id));
+    assert_ne!(replacement_id, old_id);
+    for (id, status, approvals, count) in [
+        (old_id, ReviewStatus::Superseded, 1, 2),
+        (texas_id, ReviewStatus::Pending, 0, 1),
+        (replacement_id, ReviewStatus::Pending, 0, 1),
+    ] {
+        let entry = league.review_entry(id)?.expect("submission");
+        assert_eq!(
+            (entry.status, entry.approval_count, entry.approval_threshold),
+            (status, approvals, count)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn v2_upgrade_preserves_review_state_and_legacy_media() -> anyhow::Result<()> {
     use super::review::ReviewImageFormat;
     let dir = tempfile::tempdir()?;
