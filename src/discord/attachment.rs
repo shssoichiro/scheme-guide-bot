@@ -1,18 +1,29 @@
 #[cfg(test)]
 mod tests;
 
-use crate::league::SubmissionImage;
+use crate::league::{
+    SubmissionImage,
+    review::{StoredImage, StoredImageFormat},
+};
 use image::{
     ColorType, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, metadata::Orientation,
 };
 use oxipng::{BitDepth, ColorType as PngColor, Options, RawImage};
-use serenity::all::Attachment;
+use serenity::all::{Attachment, CreateAttachment};
 use std::{io::Cursor, time::Duration};
 
 const MAX_ENCODED: usize = 10_485_760;
 const MAX_DECODED: u64 = 64 * 1024 * 1024;
 const MAX_AXIS: u32 = 8192;
 const MAX_PIXELS: u64 = 16_777_216;
+
+pub(super) fn scheme_card_attachment(image: StoredImage) -> CreateAttachment {
+    let name = match image.format {
+        StoredImageFormat::Png => "scheme-card.png",
+        StoredImageFormat::Jpeg => "scheme-card.jpg",
+    };
+    CreateAttachment::bytes(image.bytes, name)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum MediaError {

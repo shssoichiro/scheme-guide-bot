@@ -254,6 +254,15 @@ fn permits_staff(ids: &DiscordIds, ctx: StaffContext<'_>) -> bool {
             .is_some_and(|roles| roles.contains(&ids.admin_role_id))
 }
 
+fn private_message(content: impl Into<String>) -> CreateInteractionResponse {
+    CreateInteractionResponse::Message(
+        CreateInteractionResponseMessage::new()
+            .content(content)
+            .ephemeral(true)
+            .allowed_mentions(CreateAllowedMentions::new()),
+    )
+}
+
 fn staff_choices(ids: &DiscordIds, ctx: StaffContext<'_>, query: &str) -> Vec<&'static Team> {
     if permits_staff(ids, ctx) {
         autocomplete(query)
@@ -804,6 +813,14 @@ impl EventHandler for Handler {
         let (interaction, is_autocomplete) = match interaction {
             Interaction::Command(interaction) => (interaction, false),
             Interaction::Autocomplete(interaction) => (interaction, true),
+            Interaction::Component(interaction) => {
+                if interaction.data.custom_id.starts_with("scheme:approve:")
+                    && self.approve(ctx.http.as_ref(), &interaction).await.is_err()
+                {
+                    tracing::warn!("couldn't respond to a League interaction");
+                }
+                return;
+            }
             _ => return,
         };
         if interaction.data.name != "league" && interaction.data.name != "scheme" {

@@ -65,11 +65,6 @@ pub(crate) struct StoredImage {
     pub bytes: Vec<u8>,
 }
 
-// These APIs are consumed by the Discord approval and lookup handlers in the next tasks.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "approval handler is added in a later task")
-)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ApprovalOutcome {
     ClosedOrStale,
@@ -163,10 +158,6 @@ fn stored_image(row: &Row<'_>) -> rusqlite::Result<StoredImage> {
 
 impl League {
     /// Record a vote for the current tracked post. Caller must authorize the reviewer.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "approval handler is added in a later task")
-    )]
     pub(crate) fn approve_submission(
         &mut self,
         submission_id: i64,

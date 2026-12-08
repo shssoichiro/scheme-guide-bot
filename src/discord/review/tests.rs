@@ -1,9 +1,245 @@
 use super::*;
+use crate::league::review::StoredImageFormat;
 use crate::league::{SubmissionImage, test_support::submission_rows};
 use std::{
     collections::{HashMap, VecDeque},
     sync::Mutex,
 };
+
+fn approval_fixture(id: i64) -> serde_json::Value {
+    use serenity::all::{Member, Message, RoleId, UserId};
+    let mut member = Member::default();
+    member.user.id = UserId::new(202);
+    member.roles = vec![RoleId::new(130)];
+    let mut message = Message::default();
+    message.id = MessageId::new(1000);
+    message.channel_id = ChannelId::new(120);
+    serde_json::json!({
+        "id": "400", "application_id": "401",
+        "data": { "custom_id": format!("scheme:approve:{id}"), "component_type": 2 },
+        "guild_id": "100", "channel_id": "120",
+        "channel": {"id": "120", "type": 0},
+        "member": member, "message": message,
+        "token": "test", "version": 1, "locale": "en-US",
+        "entitlements": [], "attachment_size_limit": 1024
+    })
+}
+
+fn approval_ids() -> DiscordIds {
+    use serenity::all::{GuildId, RoleId};
+    DiscordIds {
+        guild_id: GuildId::new(100),
+        bot_channel_id: ChannelId::new(110),
+        office_channel_id: ChannelId::new(120),
+        admin_role_id: RoleId::new(130),
+    }
+}
+
+#[test]
+fn approval_click_requires_current_office_and_role() -> anyhow::Result<()> {
+    use serenity::all::ComponentInteraction;
+    let ids = approval_ids();
+    let valid = approval_fixture(1);
+    let interaction: ComponentInteraction = serde_json::from_value(valid.clone())?;
+    let click = approval_click(&ids, &interaction).expect("valid control");
+    assert_eq!(
+        (
+            click.submission_id,
+            click.post.channel_id,
+            click.post.message_id,
+            click.reviewer_id
+        ),
+        (1, 120, 1000, 202)
+    );
+    let mut invalid = Vec::new();
+    for (key, value) in [
+        ("guild_id", serde_json::json!("101")),
+        ("guild_id", serde_json::Value::Null),
+        ("channel_id", serde_json::json!("110")),
+        ("channel_id", serde_json::json!("121")),
+        ("channel", serde_json::json!({"id":"120","type":11})),
+        ("channel", serde_json::Value::Null),
+        ("member", serde_json::Value::Null),
+    ] {
+        let mut payload = valid.clone();
+        payload[key] = value;
+        invalid.push(payload);
+    }
+    let mut payload = valid.clone();
+    payload["message"]["channel_id"] = serde_json::json!("121");
+    invalid.push(payload);
+    for permissions in ["0", "8"] {
+        let mut payload = valid.clone();
+        payload["member"]["roles"] = serde_json::json!([]);
+        payload["member"]["permissions"] = serde_json::json!(permissions);
+        invalid.push(payload);
+    }
+    let mut payload = valid.clone();
+    payload["data"]["component_type"] = serde_json::json!(3);
+    payload["data"]["values"] = serde_json::json!([]);
+    invalid.push(payload);
+    for suffix in ["0", "-1", "01", "1:2", "9223372036854775808"] {
+        let mut payload = valid.clone();
+        payload["data"]["custom_id"] = serde_json::json!(format!("scheme:approve:{suffix}"));
+        invalid.push(payload);
+    }
+    for payload in invalid {
+        let interaction: ComponentInteraction = serde_json::from_value(payload)?;
+        assert!(approval_click(&ids, &interaction).is_err());
+    }
+    let response = serde_json::to_value(crate::discord::private_message("Denied"))?;
+    assert_eq!(response["type"], 4);
+    assert_eq!(response["data"]["flags"], 64);
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_projects_progress_and_keeps_prior_votes_after_role_removal() -> anyhow::Result<()>
+{
+    let (dir, league, id) = fixture()?;
+    rusqlite::Connection::open(dir.path().join("league.sqlite3"))?
+        .execute("DELETE FROM submission_approvals", [])?;
+    let fake = Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &league,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    assert_eq!(
+        delivery.project_locked(id, &gate.lock().await).await,
+        DeliveryOutcome::Updated
+    );
+    let payload = {
+        let posts = fake.posts.lock().unwrap();
+        let pending = &posts[&1000];
+        assert_eq!(
+            pending.image.as_ref(),
+            Some(&StoredImage {
+                bytes: vec![1, 2, 3],
+                format: StoredImageFormat::Png,
+            })
+        );
+        serde_json::to_value(review_edit_message(ReviewEdit {
+            content: pending.content.clone(),
+            image: pending.image.as_ref().map(|image| StoredImage {
+                bytes: image.bytes.clone(),
+                format: image.format,
+            }),
+            approve_submission_id: pending.approve_submission_id,
+        }))?
+    };
+    assert_eq!(payload["attachments"][0]["filename"], "scheme-card.png");
+    let button = &payload["components"][0]["components"][0];
+    assert_eq!(button["type"], 2);
+    assert_eq!(button["label"], "Approve");
+    assert_eq!(button["custom_id"], format!("scheme:approve:{id}"));
+    let post = ReviewPost {
+        channel_id: 120,
+        message_id: 1000,
+    };
+    let click = |reviewer_id| ApprovalClick {
+        submission_id: id,
+        post,
+        reviewer_id,
+    };
+    assert_eq!(
+        execute_approve(click(201), &delivery).await?.outcome,
+        ApprovalOutcome::SelfApproval
+    );
+    assert_eq!(
+        execute_approve(click(202), &delivery).await?.outcome,
+        ApprovalOutcome::Recorded {
+            count: 1,
+            threshold: 2
+        }
+    );
+    assert_eq!(
+        fake.posts.lock().unwrap()[&1000].content,
+        "Oregon — <@201> — 1/2 approvals"
+    );
+    assert_eq!(
+        execute_approve(click(202), &delivery).await?.outcome,
+        ApprovalOutcome::Duplicate
+    );
+    let mut removed = approval_fixture(id);
+    removed["member"]["roles"] = serde_json::json!([]);
+    assert!(approval_click(&approval_ids(), &serde_json::from_value(removed)?).is_err());
+    assert_eq!(
+        execute_approve(click(203), &delivery).await?.outcome,
+        ApprovalOutcome::Approved
+    );
+    assert_eq!(
+        execute_approve(click(203), &delivery).await?.outcome,
+        ApprovalOutcome::ClosedOrStale
+    );
+    let closed = &fake.posts.lock().unwrap()[&1000];
+    assert!(closed.image.is_none());
+    assert_eq!(closed.approve_submission_id, None);
+    let payload = serde_json::to_value(review_edit_message(ReviewEdit {
+        content: closed.content.clone(),
+        image: closed.image.as_ref().map(|image| StoredImage {
+            bytes: image.bytes.clone(),
+            format: image.format,
+        }),
+        approve_submission_id: closed.approve_submission_id,
+    }))?;
+    assert_eq!(payload["content"], "Oregon — Approved (2/2 approvals)");
+    for key in ["attachments", "embeds", "components"] {
+        assert_eq!(payload[key], serde_json::json!([]));
+    }
+    assert_eq!(*fake.creates.lock().unwrap(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_approval_edit_keeps_card_and_recovers() -> anyhow::Result<()> {
+    use crate::league::review::ActiveSchemeCard;
+    let (_dir, league, id) = fixture()?;
+    let oregon = find_team("oregon").unwrap();
+    let fake = Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &league,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    assert_eq!(
+        delivery.project_locked(id, &gate.lock().await).await,
+        DeliveryOutcome::Updated
+    );
+    *fake.edit_failure.lock().unwrap() = Some(EditFailure::Unavailable);
+    let click = ApprovalClick {
+        submission_id: id,
+        post: ReviewPost {
+            channel_id: 120,
+            message_id: 1000,
+        },
+        reviewer_id: 203,
+    };
+    let receipt = execute_approve(click, &delivery).await?;
+    assert_eq!(receipt.outcome, ApprovalOutcome::Approved);
+    assert!(receipt.needs_recovery);
+    assert_eq!(
+        league.lock().unwrap().review_entry(id)?.unwrap().problem,
+        Some(ReviewProblem::EditFailed)
+    );
+    assert_eq!(
+        league.lock().unwrap().active_scheme_card(oregon)?,
+        ActiveSchemeCard::Available(StoredImage {
+            bytes: vec![1, 2, 3],
+            format: StoredImageFormat::Png
+        })
+    );
+    let summary = delivery.recover_team(oregon).await?;
+    assert_eq!((summary.completed, summary.failed), (1, 0));
+    let posts = fake.posts.lock().unwrap();
+    assert!(posts[&1000].image.is_none());
+    assert_eq!(posts[&1000].approve_submission_id, None);
+    Ok(())
+}
 
 #[tokio::test]
 async fn image_patch_rate_limit_returns_unavailable_without_retry() -> anyhow::Result<()> {
@@ -74,6 +310,7 @@ async fn image_patch_rate_limit_returns_unavailable_without_retry() -> anyhow::R
                     bytes: vec![1, 2, 3],
                     format: StoredImageFormat::Png,
                 }),
+                approve_submission_id: None,
             },
         ),
     )
@@ -114,6 +351,7 @@ impl ReviewTransport for Fake {
             ReviewEdit {
                 content: "Preparing a Review Post.".into(),
                 image: None,
+                approve_submission_id: None,
             },
         );
         (!*self.create_fails.lock().unwrap()).then_some(ReviewPost {
@@ -579,6 +817,7 @@ fn redaction_clears_all_media_and_only_definite_absence_is_missing() -> anyhow::
     let payload = serde_json::to_value(review_edit_message(ReviewEdit {
         content: "done".into(),
         image: None,
+        approve_submission_id: None,
     }))?;
     assert_eq!(payload["attachments"], serde_json::json!([]));
     assert_eq!(payload["embeds"], serde_json::json!([]));

@@ -9,24 +9,175 @@ use std::{
 use anyhow::{Context as _, anyhow};
 use serenity::{
     all::{
-        ChannelId, CreateAllowedMentions, CreateAttachment, CreateMessage, EditMessage, Http,
-        HttpError, MessageId,
+        ButtonStyle, ChannelId, ComponentInteraction, ComponentInteractionDataKind,
+        CreateActionRow, CreateAllowedMentions, CreateButton, CreateMessage,
+        EditInteractionResponse, EditMessage, Http, HttpError, MessageId,
     },
     async_trait,
 };
 
-use super::{DiscordIds, check_office};
+use super::{
+    DiscordIds, Handler, StaffContext, attachment::scheme_card_attachment, check_office,
+    permits_staff, private_message,
+};
 use crate::{
     catalog::{Team, find_team},
     league::{
         League,
-        review::{ReviewPost, ReviewProblem, ReviewStatus, StoredImage, StoredImageFormat},
+        review::{ApprovalOutcome, ReviewPost, ReviewProblem, ReviewStatus, StoredImage},
     },
 };
 
 pub(super) struct ReviewEdit {
     pub(super) content: String,
     pub(super) image: Option<StoredImage>,
+    pub(super) approve_submission_id: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+struct ApprovalClick {
+    submission_id: i64,
+    post: ReviewPost,
+    reviewer_id: u64,
+}
+
+fn approval_click(
+    ids: &DiscordIds,
+    interaction: &ComponentInteraction,
+) -> Result<ApprovalClick, &'static str> {
+    let denied = "Only League Admins can approve in the current League Office.";
+    let staff = StaffContext {
+        guild_id: interaction.guild_id,
+        channel_id: interaction.channel_id,
+        channel: interaction
+            .channel
+            .as_ref()
+            .map(|channel| (channel.id, channel.kind)),
+        role_ids: interaction
+            .member
+            .as_ref()
+            .map(|member| member.roles.as_slice()),
+    };
+    if !permits_staff(ids, staff)
+        || interaction.message.channel_id != interaction.channel_id
+        || !matches!(interaction.data.kind, ComponentInteractionDataKind::Button)
+    {
+        return Err(denied);
+    }
+    let suffix = interaction
+        .data
+        .custom_id
+        .strip_prefix("scheme:approve:")
+        .ok_or(denied)?;
+    let id = suffix
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0 && id.to_string() == suffix)
+        .ok_or(denied)?;
+    let member = interaction.member.as_ref().ok_or(denied)?;
+    Ok(ApprovalClick {
+        submission_id: id,
+        post: ReviewPost {
+            channel_id: interaction.channel_id.get(),
+            message_id: interaction.message.id.get(),
+        },
+        reviewer_id: member.user.id.get(),
+    })
+}
+
+struct ApprovalReceipt {
+    outcome: ApprovalOutcome,
+    needs_recovery: bool,
+}
+
+impl ApprovalReceipt {
+    fn message(&self) -> String {
+        let message = match self.outcome {
+            ApprovalOutcome::Recorded { count, threshold } => {
+                format!("Approval saved ({count}/{threshold} approvals).")
+            }
+            ApprovalOutcome::Approved => "Approval saved. Scheme Card approved.".to_owned(),
+            ApprovalOutcome::SelfApproval => {
+                "You cannot approve your own Scheme Submission.".to_owned()
+            }
+            ApprovalOutcome::Duplicate => "You already approved this Scheme Submission.".to_owned(),
+            ApprovalOutcome::ClosedOrStale => {
+                "This Review Post is closed or no longer current.".to_owned()
+            }
+        };
+        if self.needs_recovery {
+            format!("{message} The Review Post needs recovery; use /league review team.")
+        } else {
+            message
+        }
+    }
+}
+
+async fn execute_approve(
+    click: ApprovalClick,
+    reviews: &ReviewDelivery<'_, impl ReviewTransport>,
+) -> anyhow::Result<ApprovalReceipt> {
+    let guard = reviews.gate.lock().await;
+    let outcome = reviews
+        .db(move |db| db.approve_submission(click.submission_id, click.post, click.reviewer_id))
+        .await?;
+    let needs_recovery = if matches!(
+        outcome,
+        ApprovalOutcome::Recorded { .. } | ApprovalOutcome::Approved
+    ) {
+        reviews.project_locked(click.submission_id, &guard).await == DeliveryOutcome::NeedsRecovery
+    } else {
+        false
+    };
+    Ok(ApprovalReceipt {
+        outcome,
+        needs_recovery,
+    })
+}
+
+impl Handler {
+    pub(super) async fn approve(
+        &self,
+        http: &Http,
+        interaction: &ComponentInteraction,
+    ) -> serenity::Result<()> {
+        let click = match approval_click(&self.ids, interaction) {
+            Ok(click) => click,
+            Err(message) => {
+                return interaction
+                    .create_response(http, private_message(message))
+                    .await;
+            }
+        };
+        interaction.defer_ephemeral(http).await?;
+        let transport = DiscordReviewTransport {
+            http,
+            preview_http: &self.preview_http,
+            ids: &self.ids,
+        };
+        let reviews = ReviewDelivery {
+            league: &self.league,
+            gate: &self.review_gate,
+            transport: &transport,
+            office_id: self.ids.office_channel_id,
+        };
+        let message = match execute_approve(click, &reviews).await {
+            Ok(receipt) => receipt.message(),
+            Err(_) => {
+                tracing::error!("Scheme approval database operation failed");
+                "Couldn't save the approval. Try again.".to_owned()
+            }
+        };
+        interaction
+            .edit_response(
+                http,
+                EditInteractionResponse::new()
+                    .content(message)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,11 +227,16 @@ fn review_edit_message(change: ReviewEdit) -> EditMessage {
         .remove_all_attachments();
     match change.image {
         Some(image) => {
-            let name = match image.format {
-                StoredImageFormat::Png => "scheme-card.png",
-                StoredImageFormat::Jpeg => "scheme-card.jpg",
-            };
-            message.new_attachment(CreateAttachment::bytes(image.bytes, name))
+            let message = message.new_attachment(scheme_card_attachment(image));
+            if let Some(id) = change.approve_submission_id.filter(|id| *id > 0) {
+                message.components(vec![CreateActionRow::Buttons(vec![
+                    CreateButton::new(format!("scheme:approve:{id}"))
+                        .label("Approve")
+                        .style(ButtonStyle::Primary),
+                ])])
+            } else {
+                message
+            }
         }
         None => message,
     }
@@ -287,8 +443,16 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
                 .edit(
                     post,
                     ReviewEdit {
-                        content: format!("{team} — {label}"),
+                        content: if entry.status == ReviewStatus::Approved {
+                            format!(
+                                "{team} — {label} ({}/{} approvals)",
+                                entry.approval_count, entry.approval_threshold
+                            )
+                        } else {
+                            format!("{team} — {label}")
+                        },
                         image: None,
+                        approve_submission_id: None,
                     },
                 )
                 .await
@@ -326,6 +490,7 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
                     ReviewEdit {
                         content: format!("{team} — Review moved to the current League Office."),
                         image: None,
+                        approve_submission_id: None,
                     },
                 )
                 .await
@@ -386,6 +551,7 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
                     entry.member_id, entry.approval_count, entry.approval_threshold
                 ),
                 image: Some(image),
+                approve_submission_id: Some(id),
             };
             match self.edit(target, change).await {
                 Ok(()) => {
