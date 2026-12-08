@@ -1,5 +1,6 @@
 use super::review::{
-    ActiveSchemeCard, ApprovalOutcome, ReviewPost, ReviewStatus, StoredImage, StoredImageFormat,
+    ActiveSchemeCard, ApprovalOutcome, DecisionRecipient, ReviewPost, ReviewStatus, StoredImage,
+    StoredImageFormat,
 };
 use super::*;
 use crate::catalog::find_team;
@@ -57,7 +58,10 @@ fn approvals_use_saved_threshold_and_deduplicate() -> anyhow::Result<()> {
     );
     assert_eq!(
         league.approve_submission(id, post, 203)?,
-        ApprovalOutcome::Approved
+        ApprovalOutcome::Approved(DecisionRecipient {
+            member_id: 201,
+            team_key: "oregon".into()
+        })
     );
     assert_eq!(
         league.approve_submission(id, post, 204)?,
@@ -196,8 +200,8 @@ fn final_vote_rolls_back_and_competing_writers_close_once() -> anyhow::Result<()
     })?;
     assert!(matches!(
         pair,
-        (ApprovalOutcome::Approved, ApprovalOutcome::ClosedOrStale)
-            | (ApprovalOutcome::ClosedOrStale, ApprovalOutcome::Approved)
+        (ApprovalOutcome::Approved(_), ApprovalOutcome::ClosedOrStale)
+            | (ApprovalOutcome::ClosedOrStale, ApprovalOutcome::Approved(_))
     ));
     assert_eq!(
         league.review_entry(id)?.expect("submission").approval_count,
@@ -248,7 +252,10 @@ fn active_card_survives_post_loss_and_resets_on_handoff() -> anyhow::Result<()> 
     league.track_review_post(first_id, first_post)?;
     assert_eq!(
         league.approve_submission(first_id, first_post, 202)?,
-        ApprovalOutcome::Approved
+        ApprovalOutcome::Approved(DecisionRecipient {
+            member_id: 201,
+            team_key: "oregon".into()
+        })
     );
     let UploadOutcome::Accepted {
         submission_id: second_id,
@@ -271,7 +278,10 @@ fn active_card_survives_post_loss_and_resets_on_handoff() -> anyhow::Result<()> 
     league.track_review_post(second_id, second_post)?;
     assert_eq!(
         league.approve_submission(second_id, second_post, 202)?,
-        ApprovalOutcome::Approved
+        ApprovalOutcome::Approved(DecisionRecipient {
+            member_id: 201,
+            team_key: "oregon".into()
+        })
     );
     Connection::open(&path)?.execute(
         "UPDATE scheme_submissions SET decision_at = 123 WHERE submission_id IN (?1, ?2)",

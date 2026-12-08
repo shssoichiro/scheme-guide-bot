@@ -16,7 +16,7 @@ use serenity::all::{ChannelId, ClientBuilder, GatewayIntents, GuildId, Http, Rol
 
 use crate::{
     discord::{
-        DiscordIds, Handler, league_command, preview_http, scheme_command, validate_startup,
+        DiscordIds, Handler, league_command, non_retrying_http, scheme_command, validate_startup,
     },
     league::League,
 };
@@ -81,7 +81,7 @@ async fn run() -> anyhow::Result<()> {
         database_path,
     } = Config::from_env()?;
     let http = Http::new(&token);
-    let preview_http = preview_http(&token, reqwest::Client::builder())?;
+    let non_retrying_http = non_retrying_http(&token, reqwest::Client::builder())?;
     drop(token);
     validate_startup(&http, &ids).await?;
 
@@ -107,7 +107,7 @@ async fn run() -> anyhow::Result<()> {
         .event_handler(Handler::new(
             ids,
             Arc::new(Mutex::new(league)),
-            preview_http,
+            non_retrying_http,
         )?)
         .await
         .map_err(|_| anyhow!("cannot initialize the Discord gateway client"))?;

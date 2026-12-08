@@ -29,7 +29,7 @@ use crate::{
     },
 };
 use lookup::{ViewContext, view_choices};
-pub(crate) use review::preview_http;
+pub(crate) use review::non_retrying_http;
 use review::{DeliveryOutcome, DiscordReviewTransport, ReviewDelivery, ReviewTransport};
 pub(crate) use submission::scheme_command;
 use submission::{
@@ -639,14 +639,14 @@ pub(crate) struct Handler {
     cdn: reqwest::Client,
     uploads: tokio::sync::Semaphore,
     review_gate: tokio::sync::Mutex<()>,
-    preview_http: Http,
+    non_retrying_http: Http,
 }
 
 impl Handler {
     pub(crate) fn new(
         ids: DiscordIds,
         league: Arc<Mutex<League>>,
-        preview_http: Http,
+        non_retrying_http: Http,
     ) -> anyhow::Result<Self> {
         let cdn = attachment::cdn_client_builder()
             .build()
@@ -657,7 +657,7 @@ impl Handler {
             cdn,
             uploads: tokio::sync::Semaphore::new(2),
             review_gate: tokio::sync::Mutex::new(()),
-            preview_http,
+            non_retrying_http,
         })
     }
 
@@ -694,7 +694,7 @@ impl Handler {
         interaction.defer_ephemeral(http).await?;
         let transport = DiscordReviewTransport {
             http,
-            preview_http: &self.preview_http,
+            non_retrying_http: &self.non_retrying_http,
             ids: &self.ids,
         };
         let reviews = ReviewDelivery {
@@ -762,7 +762,7 @@ impl Handler {
         interaction.defer_ephemeral(http).await?;
         let transport = DiscordReviewTransport {
             http,
-            preview_http: &self.preview_http,
+            non_retrying_http: &self.non_retrying_http,
             ids: &self.ids,
         };
         let reviews = ReviewDelivery {

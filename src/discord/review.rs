@@ -11,7 +11,7 @@ use serenity::{
     all::{
         ButtonStyle, ChannelId, ComponentInteraction, ComponentInteractionDataKind,
         CreateActionRow, CreateAllowedMentions, CreateButton, CreateMessage,
-        EditInteractionResponse, EditMessage, Http, HttpError, MessageId,
+        EditInteractionResponse, EditMessage, Http, HttpError, MessageFlags, MessageId, UserId,
     },
     async_trait,
 };
@@ -24,7 +24,10 @@ use crate::{
     catalog::{Team, find_team},
     league::{
         League,
-        review::{ApprovalOutcome, ReviewPost, ReviewProblem, ReviewStatus, StoredImage},
+        review::{
+            ApprovalOutcome, DecisionRecipient, ReviewPost, ReviewProblem, ReviewStatus,
+            StoredImage,
+        },
     },
 };
 
@@ -96,7 +99,7 @@ impl ApprovalReceipt {
             ApprovalOutcome::Recorded { count, threshold } => {
                 format!("Approval saved ({count}/{threshold} approvals).")
             }
-            ApprovalOutcome::Approved => "Approval saved. Scheme Card approved.".to_owned(),
+            ApprovalOutcome::Approved(_) => "Approval saved. Scheme Card approved.".to_owned(),
             ApprovalOutcome::SelfApproval => {
                 "You cannot approve your own Scheme Submission.".to_owned()
             }
@@ -123,12 +126,18 @@ async fn execute_approve(
         .await?;
     let needs_recovery = if matches!(
         outcome,
-        ApprovalOutcome::Recorded { .. } | ApprovalOutcome::Approved
+        ApprovalOutcome::Recorded { .. } | ApprovalOutcome::Approved(_)
     ) {
         reviews.project_locked(click.submission_id, &guard).await == DeliveryOutcome::NeedsRecovery
     } else {
         false
     };
+    drop(guard);
+    if let ApprovalOutcome::Approved(recipient) = &outcome {
+        reviews
+            .notify_decision(click.submission_id, recipient, "approved", None)
+            .await;
+    }
     Ok(ApprovalReceipt {
         outcome,
         needs_recovery,
@@ -152,7 +161,7 @@ impl Handler {
         interaction.defer_ephemeral(http).await?;
         let transport = DiscordReviewTransport {
             http,
-            preview_http: &self.preview_http,
+            non_retrying_http: &self.non_retrying_http,
             ids: &self.ids,
         };
         let reviews = ReviewDelivery {
@@ -187,20 +196,35 @@ pub(super) enum EditFailure {
     Unconfirmed,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DecisionDmFailure {
+    Discord { status: u16, code: isize },
+    RequestFailed,
+    TimedOut,
+}
+
 #[async_trait]
 pub(super) trait ReviewTransport: Sync {
     async fn verify_office(&self) -> bool;
     async fn create_placeholder(&self) -> Option<ReviewPost>;
     async fn edit(&self, post: ReviewPost, change: ReviewEdit) -> Result<(), EditFailure>;
+    async fn send_decision_dm(
+        &self,
+        recipient_id: u64,
+        message: CreateMessage,
+    ) -> Result<(), DecisionDmFailure>;
 }
 
 pub(super) struct DiscordReviewTransport<'a> {
     pub(super) http: &'a Http,
-    pub(super) preview_http: &'a Http,
+    pub(super) non_retrying_http: &'a Http,
     pub(super) ids: &'a DiscordIds,
 }
 
-pub(crate) fn preview_http(token: &str, client: reqwest::ClientBuilder) -> anyhow::Result<Http> {
+pub(crate) fn non_retrying_http(
+    token: &str,
+    client: reqwest::ClientBuilder,
+) -> anyhow::Result<Http> {
     // SECURITY: A hidden rate-limit wait or retry would outlive the Office check.
     let client = client
         .retry(reqwest::retry::never())
@@ -217,6 +241,23 @@ fn review_placeholder() -> CreateMessage {
     CreateMessage::new()
         .content("Preparing a Review Post.")
         .allowed_mentions(CreateAllowedMentions::new())
+}
+
+fn decision_dm_message(
+    team_key: &str,
+    decision: &'static str,
+    reason: Option<&str>,
+) -> CreateMessage {
+    let team = find_team(team_key).map_or("Unknown Team", |team| team.name);
+    let mut content = format!("{team} — Scheme Submission {decision}.");
+    if let Some(reason) = reason {
+        content.push_str("\nReason: ");
+        content.push_str(reason);
+    }
+    CreateMessage::new()
+        .content(content)
+        .allowed_mentions(CreateAllowedMentions::new())
+        .flags(MessageFlags::SUPPRESS_EMBEDS)
 }
 
 fn review_edit_message(change: ReviewEdit) -> EditMessage {
@@ -249,6 +290,25 @@ fn is_missing_review_post(status: u16, code: isize) -> bool {
 
 #[async_trait]
 impl ReviewTransport for DiscordReviewTransport<'_> {
+    async fn send_decision_dm(
+        &self,
+        recipient_id: u64,
+        message: CreateMessage,
+    ) -> Result<(), DecisionDmFailure> {
+        UserId::new(recipient_id)
+            .direct_message(self.non_retrying_http, message)
+            .await
+            .map(|_| ())
+            .map_err(|error| match error {
+                serenity::Error::Http(HttpError::UnsuccessfulRequest(response)) => {
+                    DecisionDmFailure::Discord {
+                        status: response.status_code.as_u16(),
+                        code: response.error.code,
+                    }
+                }
+                _ => DecisionDmFailure::RequestFailed,
+            })
+    }
     async fn verify_office(&self) -> bool {
         async {
             let guild = self.ids.guild_id.to_partial_guild(self.http).await?;
@@ -285,7 +345,7 @@ impl ReviewTransport for DiscordReviewTransport<'_> {
 
     async fn edit(&self, post: ReviewPost, change: ReviewEdit) -> Result<(), EditFailure> {
         let http = if change.image.is_some() {
-            self.preview_http
+            self.non_retrying_http
         } else {
             self.http
         };
@@ -339,6 +399,32 @@ pub(super) struct ReviewDelivery<'a, D> {
 }
 
 impl<D: ReviewTransport> ReviewDelivery<'_, D> {
+    pub(super) async fn notify_decision(
+        &self,
+        submission_id: i64,
+        recipient: &DecisionRecipient,
+        decision: &'static str,
+        reason: Option<&str>,
+    ) {
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            self.transport.send_decision_dm(
+                recipient.member_id,
+                decision_dm_message(&recipient.team_key, decision, reason),
+            ),
+        )
+        .await
+        .unwrap_or(Err(DecisionDmFailure::TimedOut));
+        if let Err(failure) = result {
+            tracing::warn!(
+                submission_id,
+                recipient_id = recipient.member_id,
+                decision,
+                ?failure,
+                "Scheme decision DM failed"
+            );
+        }
+    }
     async fn verify_office(&self) -> bool {
         tokio::time::timeout(Duration::from_secs(5), self.transport.verify_office())
             .await

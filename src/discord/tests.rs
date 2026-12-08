@@ -1212,13 +1212,13 @@ async fn view_defers_privately_and_clears_failed_attachment_on_original_response
         assert!(listener.accept().is_err(), "unexpected public fallback");
         Ok(requests)
     });
-    let mut http = review::preview_http("test-token", reqwest::Client::builder().no_proxy())?;
+    let mut http = review::non_retrying_http("test-token", reqwest::Client::builder().no_proxy())?;
     http.proxy = Some(format!("http://{address}"));
     http.set_application_id(serenity::all::ApplicationId::new(401));
     let handler = Handler::new(
         ids(),
         Arc::new(Mutex::new(db)),
-        review::preview_http("test-token", reqwest::Client::builder().no_proxy())?,
+        review::non_retrying_http("test-token", reqwest::Client::builder().no_proxy())?,
     )?;
     let interaction: CommandInteraction = serde_json::from_value(json!({
         "id":"400", "application_id":"401", "data":view_data(json!([{"name":"team","type":3,"value":"oregon"}])),
@@ -1406,6 +1406,7 @@ async fn replacement_and_handoff_project_the_committed_outcome() -> anyhow::Resu
         assert!(posts[&1000].image.is_none());
         assert!(posts[&1001].image.is_some());
     }
+    assert!(fake.dms.lock().unwrap().is_empty());
     let roles = [ids.admin_role_id];
     let staff = StaffContext {
         guild_id: Some(ids.guild_id),
@@ -1430,6 +1431,7 @@ async fn replacement_and_handoff_project_the_committed_outcome() -> anyhow::Resu
     assert_eq!(posts[&1001].content, "Oregon — Assignment ended");
     assert!(posts[&1001].image.is_none());
     assert_eq!(*fake.creates.lock().unwrap(), 2);
+    assert!(fake.dms.lock().unwrap().is_empty());
     Ok(())
 }
 

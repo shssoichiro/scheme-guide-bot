@@ -66,12 +66,18 @@ pub(crate) struct StoredImage {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DecisionRecipient {
+    pub member_id: u64,
+    pub team_key: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ApprovalOutcome {
     ClosedOrStale,
     SelfApproval,
     Duplicate,
     Recorded { count: i64, threshold: i64 },
-    Approved,
+    Approved(DecisionRecipient),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -149,6 +155,35 @@ fn stored_image(row: &Row<'_>) -> rusqlite::Result<StoredImage> {
     })
 }
 
+fn pending_review(
+    tx: &rusqlite::Transaction<'_>,
+    submission_id: i64,
+    post: ReviewPost,
+) -> rusqlite::Result<Option<(DecisionRecipient, i64)>> {
+    tx.query_row(
+        "SELECT a.team_key, a.member_id, s.approval_threshold FROM scheme_submissions s
+         JOIN team_assignments a ON a.assignment_id = s.assignment_id
+         JOIN review_delivery d ON d.submission_id = s.submission_id
+         WHERE s.submission_id = ?1 AND s.status = 'pending' AND a.ended_at IS NULL
+           AND d.channel_id = ?2 AND d.message_id = ?3",
+        params![
+            submission_id,
+            post.channel_id.to_string(),
+            post.message_id.to_string()
+        ],
+        |row| {
+            Ok((
+                DecisionRecipient {
+                    team_key: row.get(0)?,
+                    member_id: snowflake(&row.get::<_, String>(1)?, 1)?,
+                },
+                row.get(2)?,
+            ))
+        },
+    )
+    .optional()
+}
+
 impl League {
     /// Record a vote for the current tracked post. Caller must authorize the reviewer.
     pub(crate) fn approve_submission(
@@ -160,28 +195,13 @@ impl League {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let submission: Option<(String, i64)> = tx
-            .query_row(
-                "SELECT a.member_id, s.approval_threshold FROM scheme_submissions s
-             JOIN team_assignments a ON a.assignment_id = s.assignment_id
-             JOIN review_delivery d ON d.submission_id = s.submission_id
-             WHERE s.submission_id = ?1 AND s.status = 'pending' AND a.ended_at IS NULL
-               AND d.channel_id = ?2 AND d.message_id = ?3",
-                params![
-                    submission_id,
-                    post.channel_id.to_string(),
-                    post.message_id.to_string()
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some((member_id, threshold)) = submission else {
+        let Some((recipient, threshold)) = pending_review(&tx, submission_id, post)? else {
             return Ok(ApprovalOutcome::ClosedOrStale);
         };
-        let reviewer_id = reviewer_id.to_string();
-        if member_id == reviewer_id {
+        if recipient.member_id == reviewer_id {
             return Ok(ApprovalOutcome::SelfApproval);
         }
+        let reviewer_id = reviewer_id.to_string();
         let inserted = tx.execute(
             "INSERT INTO submission_approvals (submission_id, admin_id) VALUES (?1, ?2)
              ON CONFLICT(submission_id, admin_id) DO NOTHING",
@@ -204,7 +224,7 @@ impl League {
             if updated != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
-            ApprovalOutcome::Approved
+            ApprovalOutcome::Approved(recipient)
         } else {
             ApprovalOutcome::Recorded { count, threshold }
         };
