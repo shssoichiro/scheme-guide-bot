@@ -1,4 +1,5 @@
 mod attachment;
+mod review;
 mod submission;
 #[cfg(test)]
 mod tests;
@@ -23,6 +24,7 @@ use crate::{
     catalog::{Team, autocomplete, find_team},
     league::{AssignOutcome, League, PendingSubmission, UnassignOutcome},
 };
+use review::{DeliveryOutcome, DiscordReviewTransport, ReviewDelivery, ReviewTransport};
 pub(crate) use submission::scheme_command;
 use submission::{
     SubmitContext, execute_submit, permits_submit, submit_action, submit_choices, submit_options,
@@ -86,24 +88,43 @@ fn check_setup(
         ids.bot_channel_id != ids.office_channel_id,
         "the bot channel and League Office must differ"
     );
-    for (label, channel, expected_id) in [
-        ("bot channel", bot_channel, ids.bot_channel_id),
-        ("League Office", office, ids.office_channel_id),
-    ] {
-        ensure!(
-            channel.id == expected_id
-                && channel.guild_id == ids.guild_id
-                && channel.kind == ChannelType::Text,
-            "{label} must be the configured text channel in the configured Discord server"
-        );
-        ensure!(
-            guild
-                .user_permissions_in(channel, bot)
-                .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES),
-            "bot needs View Channel and Send Messages in the {label}"
-        );
-    }
+    ensure!(
+        bot_channel.id == ids.bot_channel_id
+            && bot_channel.guild_id == ids.guild_id
+            && bot_channel.kind == ChannelType::Text,
+        "bot channel must be the configured text channel in the configured Discord server"
+    );
+    ensure!(
+        guild
+            .user_permissions_in(bot_channel, bot)
+            .contains(Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES),
+        "bot needs View Channel and Send Messages in the bot channel"
+    );
+    check_office(ids, guild, bot, office)
+}
 
+fn check_office(
+    ids: &DiscordIds,
+    guild: &PartialGuild,
+    bot: &Member,
+    office: &GuildChannel,
+) -> anyhow::Result<()> {
+    ensure!(
+        guild.id == ids.guild_id
+            && bot.guild_id == ids.guild_id
+            && bot.user.bot
+            && office.id == ids.office_channel_id
+            && office.guild_id == ids.guild_id
+            && office.kind == ChannelType::Text
+            && ids.bot_channel_id != ids.office_channel_id,
+        "invalid League Office or bot identity"
+    );
+    ensure!(
+        guild.user_permissions_in(office, bot).contains(
+            Permissions::VIEW_CHANNEL | Permissions::SEND_MESSAGES | Permissions::ATTACH_FILES
+        ),
+        "bot needs View Channel, Send Messages and Attach Files in the League Office"
+    );
     let everyone_id = RoleId::new(ids.guild_id.get());
     ensure!(
         ids.admin_role_id != everyone_id,
@@ -178,6 +199,7 @@ fn check_setup(
 struct StaffContext<'a> {
     guild_id: Option<GuildId>,
     channel_id: ChannelId,
+    channel: Option<(ChannelId, ChannelType)>,
     role_ids: Option<&'a [RoleId]>,
 }
 
@@ -208,11 +230,13 @@ enum StaffReply {
     MemberLookupUnavailable,
     Assign(AssignOutcome),
     Unassign(UnassignOutcome),
+    UnassignedNeedsCleanup,
 }
 
 fn permits_staff(ids: &DiscordIds, ctx: StaffContext<'_>) -> bool {
     ctx.guild_id == Some(ids.guild_id)
         && ctx.channel_id == ids.office_channel_id
+        && ctx.channel == Some((ids.office_channel_id, ChannelType::Text))
         && ctx
             .role_ids
             .is_some_and(|roles| roles.contains(&ids.admin_role_id))
@@ -230,7 +254,7 @@ async fn execute_staff<F, Fut>(
     ids: &DiscordIds,
     ctx: StaffContext<'_>,
     action: StaffAction<'_>,
-    league: Arc<Mutex<League>>,
+    reviews: &ReviewDelivery<'_, impl ReviewTransport>,
     lookup: F,
 ) -> anyhow::Result<StaffReply>
 where
@@ -241,15 +265,9 @@ where
         return Ok(StaffReply::Denied);
     }
     if matches!(action, StaffAction::Review) {
-        return tokio::task::spawn_blocking(move || {
-            let league = league
-                .lock()
-                .map_err(|_| anyhow!("League database lock poisoned"))?;
-            Ok(StaffReply::Review(review_pages(
-                &league.pending_submissions()?,
-            )))
-        })
-        .await?;
+        return Ok(StaffReply::Review(review_pages(
+            &reviews.db(|league| league.pending_submissions()).await?,
+        )));
     }
     let team_key = match action {
         StaffAction::Assign { team_key, .. } | StaffAction::Unassign { team_key } => team_key,
@@ -267,16 +285,23 @@ where
     } else {
         None
     };
-    tokio::task::spawn_blocking(move || {
-        let mut league = league
-            .lock()
-            .map_err(|_| anyhow!("League database lock poisoned"))?;
-        match member {
-            Some(member_id) => Ok(StaffReply::Assign(league.assign(team, member_id)?)),
-            None => Ok(StaffReply::Unassign(league.unassign(team)?)),
-        }
-    })
-    .await?
+    if let Some(member_id) = member {
+        return Ok(StaffReply::Assign(
+            reviews
+                .db(move |league| league.assign(team, member_id))
+                .await?,
+        ));
+    }
+    let guard = reviews.gate.lock().await;
+    let outcome = reviews.db(move |league| league.unassign(team)).await?;
+    if let UnassignOutcome::Unassigned {
+        closed_submission_id: Some(id),
+    } = outcome
+        && reviews.project_locked(id, &guard).await == DeliveryOutcome::NeedsRecovery
+    {
+        return Ok(StaffReply::UnassignedNeedsCleanup);
+    }
+    Ok(StaffReply::Unassign(outcome))
 }
 
 pub(crate) fn league_command() -> CreateCommand {
@@ -430,7 +455,10 @@ impl StaffReply {
             Self::Assign(AssignOutcome::Occupied) => {
                 "This Team is already assigned. Unassign it before assigning it to someone else."
             }
-            Self::Unassign(UnassignOutcome::Unassigned) => "Team unassigned.",
+            Self::Unassign(UnassignOutcome::Unassigned { .. }) => "Team unassigned.",
+            Self::UnassignedNeedsCleanup => {
+                "Team unassigned, but a Review Post still needs cleanup."
+            }
             Self::Unassign(UnassignOutcome::AlreadyUnassigned) => {
                 "This Team is already unassigned."
             }
@@ -443,6 +471,7 @@ pub(crate) struct Handler {
     league: Arc<Mutex<League>>,
     cdn: reqwest::Client,
     uploads: tokio::sync::Semaphore,
+    review_gate: tokio::sync::Mutex<()>,
 }
 
 impl Handler {
@@ -455,6 +484,7 @@ impl Handler {
             league,
             cdn,
             uploads: tokio::sync::Semaphore::new(2),
+            review_gate: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -489,12 +519,22 @@ impl Handler {
             return Ok(());
         };
         interaction.defer_ephemeral(http).await?;
+        let transport = DiscordReviewTransport {
+            http,
+            ids: &self.ids,
+        };
+        let reviews = ReviewDelivery {
+            league: &self.league,
+            gate: &self.review_gate,
+            transport: &transport,
+            office_id: self.ids.office_channel_id,
+        };
         let reply = execute_submit(
             &self.ids,
             context,
             action,
             interaction.id.get(),
-            Arc::clone(&self.league),
+            &reviews,
             &self.uploads,
             |target| attachment::load_image(&self.cdn, target),
         )
@@ -547,13 +587,19 @@ impl Handler {
         let Some(action) = action else { return Ok(()) };
         interaction.defer_ephemeral(http).await?;
         let is_review = matches!(action, StaffAction::Review);
-        let reply = execute_staff(
-            &self.ids,
-            staff,
-            action,
-            Arc::clone(&self.league),
-            |guild, user| member_status(http, guild, user),
-        )
+        let transport = DiscordReviewTransport {
+            http,
+            ids: &self.ids,
+        };
+        let reviews = ReviewDelivery {
+            league: &self.league,
+            gate: &self.review_gate,
+            transport: &transport,
+            office_id: self.ids.office_channel_id,
+        };
+        let reply = execute_staff(&self.ids, staff, action, &reviews, |guild, user| {
+            member_status(http, guild, user)
+        })
         .await;
         let pages = match reply {
             Ok(StaffReply::Review(pages)) => pages,
@@ -617,6 +663,10 @@ impl EventHandler for Handler {
         let staff = StaffContext {
             guild_id: interaction.guild_id,
             channel_id: interaction.channel_id,
+            channel: interaction
+                .channel
+                .as_ref()
+                .map(|channel| (channel.id, channel.kind)),
             role_ids: interaction
                 .member
                 .as_ref()

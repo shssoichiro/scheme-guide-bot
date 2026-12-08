@@ -38,6 +38,7 @@ fn startup_requires_configured_text_channels_staff_role_and_permissions() -> any
     everyone.guild_id = ids.guild_id;
     everyone.permissions = Permissions::VIEW_CHANNEL
         | Permissions::SEND_MESSAGES
+        | Permissions::ATTACH_FILES
         | Permissions::USE_APPLICATION_COMMANDS;
     let mut admin = Role::default();
     admin.id = ids.admin_role_id;
@@ -118,6 +119,34 @@ fn startup_requires_configured_text_channels_staff_role_and_permissions() -> any
     let mut no_bot_send = office.clone();
     no_bot_send.permission_overwrites[2].deny = Permissions::SEND_MESSAGES;
     assert!(check_setup(&ids, &guild, &bot, &chat, &no_bot_send).is_err());
+    let mut no_bot_attach = office.clone();
+    no_bot_attach.permission_overwrites[2].deny = Permissions::ATTACH_FILES;
+    assert!(check_setup(&ids, &guild, &bot, &chat, &no_bot_attach).is_err());
+    let mut extra_member = office.clone();
+    extra_member
+        .permission_overwrites
+        .push(PermissionOverwrite {
+            kind: PermissionOverwriteType::Member(UserId::new(211)),
+            deny: Permissions::empty(),
+            allow: Permissions::VIEW_CHANNEL,
+        });
+    assert!(check_setup(&ids, &guild, &bot, &chat, &extra_member).is_err());
+    let mut managed_guild = guild.clone();
+    let mut managed = Role::default();
+    managed.id = RoleId::new(132);
+    managed.guild_id = ids.guild_id;
+    managed.managed = true;
+    managed.tags.bot_id = Some(bot.user.id);
+    managed_guild.roles.insert(managed.id, managed);
+    let mut managed_office = office.clone();
+    managed_office
+        .permission_overwrites
+        .push(PermissionOverwrite {
+            kind: PermissionOverwriteType::Role(RoleId::new(132)),
+            deny: Permissions::empty(),
+            allow: Permissions::VIEW_CHANNEL,
+        });
+    check_setup(&ids, &managed_guild, &bot, &chat, &managed_office)?;
     let mut no_staff_commands = office.clone();
     no_staff_commands.permission_overwrites[1].deny = Permissions::USE_APPLICATION_COMMANDS;
     assert!(check_setup(&ids, &guild, &bot, &chat, &no_staff_commands).is_err());
@@ -128,16 +157,78 @@ fn startup_requires_configured_text_channels_staff_role_and_permissions() -> any
 }
 
 #[tokio::test]
+async fn staff_commands_and_autocomplete_require_reported_text_office() -> anyhow::Result<()> {
+    let (dir, store, id) = review::tests::fixture()?;
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    assert_eq!(
+        delivery.project_locked(id, &gate.lock().await).await,
+        DeliveryOutcome::Updated
+    );
+    let ids = ids();
+    let roles = [ids.admin_role_id];
+    let staff = StaffContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.office_channel_id,
+        channel: Some((ids.office_channel_id, ChannelType::Text)),
+        role_ids: Some(&roles),
+    };
+    let before = assignment_rows(&dir.path().join("league.sqlite3"))?;
+    let action = StaffAction::Unassign { team_key: "oregon" };
+    let no_lookup = |_, _| async { panic!("unassign must not look up members") };
+    for channel in [
+        Some((ids.office_channel_id, ChannelType::News)),
+        Some((ChannelId::new(121), ChannelType::Text)),
+        None,
+    ] {
+        let denied = StaffContext { channel, ..staff };
+        assert_eq!(
+            execute_staff(&ids, denied, action, &delivery, no_lookup).await?,
+            StaffReply::Denied
+        );
+        assert!(staff_choices(&ids, denied, "oregon").is_empty());
+        assert_eq!(assignment_rows(&dir.path().join("league.sqlite3"))?, before);
+    }
+    assert!(!staff_choices(&ids, staff, "oregon").is_empty());
+    *fake.verifies.lock().unwrap() = vec![false].into();
+    assert!(matches!(
+        execute_staff(&ids, staff, action, &delivery, no_lookup).await?,
+        StaffReply::Unassign(UnassignOutcome::Unassigned {
+            closed_submission_id: Some(_)
+        })
+    ));
+    let posts = fake.posts.lock().unwrap();
+    assert_eq!(posts[&1000].content, "Oregon — Assignment ended");
+    assert!(posts[&1000].image.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn office_commands_write_only_when_authorized_and_valid() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("league.sqlite3");
     let store = Arc::new(Mutex::new(League::open(&path, 100)?));
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
     let ids = ids();
     let roles = [ids.admin_role_id];
     let administrator_only = [RoleId::new(131)];
     let staff = StaffContext {
         guild_id: Some(ids.guild_id),
         channel_id: ids.office_channel_id,
+        channel: Some((ids.office_channel_id, ChannelType::Text)),
         role_ids: Some(&roles),
     };
     let initial_rows = assignment_rows(&path)?;
@@ -179,7 +270,7 @@ async fn office_commands_write_only_when_authorized_and_valid() -> anyhow::Resul
         },
     ] {
         assert_eq!(
-            execute_staff(&ids, denied, assign, Arc::clone(&store), no_lookup).await?,
+            execute_staff(&ids, denied, assign, &delivery, no_lookup).await?,
             StaffReply::Denied,
         );
         assert!(staff_choices(&ids, denied, "").is_empty());
@@ -194,7 +285,7 @@ async fn office_commands_write_only_when_authorized_and_valid() -> anyhow::Resul
                 team_key: "fake-key",
                 member_id: UserId::new(201)
             },
-            Arc::clone(&store),
+            &delivery,
             no_lookup
         )
         .await?,
@@ -209,7 +300,7 @@ async fn office_commands_write_only_when_authorized_and_valid() -> anyhow::Resul
             StaffReply::MemberLookupUnavailable,
         ),
     ] {
-        let reply = execute_staff(&ids, staff, assign, Arc::clone(&store), |guild, user| {
+        let reply = execute_staff(&ids, staff, assign, &delivery, |guild, user| {
             assert_eq!(guild, ids.guild_id);
             assert_eq!(user, UserId::new(201));
             ready(status)
@@ -221,7 +312,7 @@ async fn office_commands_write_only_when_authorized_and_valid() -> anyhow::Resul
 
     let human = |_, _| ready(MemberStatus::Human);
     assert_eq!(
-        execute_staff(&ids, staff, assign, Arc::clone(&store), human).await?,
+        execute_staff(&ids, staff, assign, &delivery, human).await?,
         StaffReply::Assign(AssignOutcome::Assigned)
     );
     let assigned_rows = assignment_rows(&path)?;
@@ -233,23 +324,32 @@ async fn office_commands_write_only_when_authorized_and_valid() -> anyhow::Resul
         ..staff
     };
     assert_eq!(
-        execute_staff(&ids, removed, unassign, Arc::clone(&store), no_lookup).await?,
+        execute_staff(&ids, removed, unassign, &delivery, no_lookup).await?,
         StaffReply::Denied
     );
     assert_eq!(assignment_rows(&path)?, assigned_rows);
     drop(store);
 
     let store = Arc::new(Mutex::new(League::open(&path, 100)?));
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
     let moved = DiscordIds {
         office_channel_id: ChannelId::new(122),
         ..ids
     };
     let new_office = StaffContext {
         channel_id: moved.office_channel_id,
+        channel: Some((moved.office_channel_id, ChannelType::Text)),
         ..staff
     };
     assert_eq!(
-        execute_staff(&moved, staff, unassign, Arc::clone(&store), no_lookup).await?,
+        execute_staff(&moved, staff, unassign, &delivery, no_lookup).await?,
         StaffReply::Denied
     );
     let challenger = StaffAction::Assign {
@@ -257,13 +357,15 @@ async fn office_commands_write_only_when_authorized_and_valid() -> anyhow::Resul
         member_id: UserId::new(202),
     };
     assert_eq!(
-        execute_staff(&moved, new_office, challenger, Arc::clone(&store), human).await?,
+        execute_staff(&moved, new_office, challenger, &delivery, human).await?,
         StaffReply::Assign(AssignOutcome::Occupied)
     );
     assert_eq!(assignment_rows(&path)?, assigned_rows);
     assert_eq!(
-        execute_staff(&moved, new_office, unassign, store, no_lookup).await?,
-        StaffReply::Unassign(UnassignOutcome::Unassigned)
+        execute_staff(&moved, new_office, unassign, &delivery, no_lookup).await?,
+        StaffReply::Unassign(UnassignOutcome::Unassigned {
+            closed_submission_id: None
+        })
     );
     assert!(assignment_rows(&path)?[0].ended_at.is_some());
     Ok(())
@@ -328,10 +430,10 @@ async fn review_lists_current_pending_after_reopen_and_denies_non_staff() -> any
             if upload == 302 {
                 settings.execute("UPDATE league_settings SET approval_threshold = 2", [])?;
             }
-            assert_eq!(
+            assert!(matches!(
                 store.accept_submission(team, assignment, member, upload, &image)?,
-                UploadOutcome::Accepted
-            );
+                UploadOutcome::Accepted { .. }
+            ));
             if upload == 302 {
                 settings.execute("UPDATE league_settings SET approval_threshold = 3", [])?;
             }
@@ -344,25 +446,27 @@ async fn review_lists_current_pending_after_reopen_and_denies_non_staff() -> any
     assert_eq!(before[1].approval_threshold, 2);
     let replacement_time = before[1].submitted_at;
     let store = Arc::new(Mutex::new(League::open(&path, 100)?));
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
     let ids = ids();
     let roles = [ids.admin_role_id];
     let other_roles = [RoleId::new(131)];
     let staff = StaffContext {
         guild_id: Some(ids.guild_id),
         channel_id: ids.office_channel_id,
+        channel: Some((ids.office_channel_id, ChannelType::Text)),
         role_ids: Some(&roles),
     };
     let no_lookup = |_: GuildId, _: UserId| -> std::future::Ready<MemberStatus> {
         panic!("review must not look up a member")
     };
-    let reply = execute_staff(
-        &ids,
-        staff,
-        StaffAction::Review,
-        Arc::clone(&store),
-        no_lookup,
-    )
-    .await?;
+    let reply = execute_staff(&ids, staff, StaffAction::Review, &delivery, no_lookup).await?;
     let StaffReply::Review(pages) = reply else {
         panic!("expected review pages")
     };
@@ -404,14 +508,7 @@ async fn review_lists_current_pending_after_reopen_and_denies_non_staff() -> any
         },
     ] {
         assert_eq!(
-            execute_staff(
-                &ids,
-                denied,
-                StaffAction::Review,
-                Arc::clone(&store),
-                no_lookup
-            )
-            .await?,
+            execute_staff(&ids, denied, StaffAction::Review, &delivery, no_lookup).await?,
             StaffReply::Denied
         );
     }
@@ -482,21 +579,25 @@ async fn review_sorts_pending_and_reports_invalid_member_ids() -> anyhow::Result
     let staff = StaffContext {
         guild_id: Some(ids.guild_id),
         channel_id: ids.office_channel_id,
+        channel: Some((ids.office_channel_id, ChannelType::Text)),
         role_ids: Some(&roles),
     };
     let no_lookup = |_: GuildId, _: UserId| -> std::future::Ready<MemberStatus> {
         panic!("review does not look up members")
     };
+    let store = Arc::new(Mutex::new(store));
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
     assert!(
-        execute_staff(
-            &ids,
-            staff,
-            StaffAction::Review,
-            Arc::new(Mutex::new(store)),
-            no_lookup
-        )
-        .await
-        .is_err()
+        execute_staff(&ids, staff, StaffAction::Review, &delivery, no_lookup)
+            .await
+            .is_err()
     );
     Ok(())
 }
@@ -513,6 +614,292 @@ fn submit_data() -> CommandData {
             "url": "https://cdn.discordapp.com/a?sig=123", "proxy_url": "https://media.discordapp.net/a"
         }}}
     })).expect("command fixture")
+}
+
+#[tokio::test]
+async fn failed_preview_edit_keeps_assignee_receipt_honest() -> anyhow::Result<()> {
+    use crate::league::review::{ReviewProblem, ReviewStatus};
+    for create_fails in [true, false] {
+        let (dir, store, _id) = review::tests::fixture()?;
+        let fake = review::tests::Fake::default();
+        *fake.create_fails.lock().unwrap() = create_fails;
+        if !create_fails {
+            *fake.edit_failure.lock().unwrap() = Some(review::EditFailure::Unavailable);
+        }
+        let gate = tokio::sync::Mutex::new(());
+        let delivery = review::ReviewDelivery {
+            league: &store,
+            gate: &gate,
+            transport: &fake,
+            office_id: ChannelId::new(120),
+        };
+        let ids = ids();
+        let ctx = SubmitContext {
+            guild_id: Some(ids.guild_id),
+            channel_id: ids.bot_channel_id,
+            member_id: Some(UserId::new(201)),
+        };
+        let data = submit_data();
+        let reply = execute_submit(
+            &ids,
+            ctx,
+            submit_action(&data).unwrap(),
+            302,
+            &delivery,
+            &tokio::sync::Semaphore::new(2),
+            |_| async { Ok(SubmissionImage { bytes: vec![7] }) },
+        )
+        .await?;
+        assert_eq!(reply, SubmitReply::SavedNeedsRecovery);
+        assert_eq!(
+            reply.message(),
+            "Scheme Card saved, but its Review Post needs staff recovery."
+        );
+        let id = submission_rows(&dir.path().join("league.sqlite3"))?[1].id;
+        let entry = store.lock().unwrap().review_entry(id)?.unwrap();
+        assert_eq!(entry.status, ReviewStatus::Pending);
+        assert_eq!(
+            entry.problem,
+            Some(if create_fails {
+                ReviewProblem::CreateFailed
+            } else {
+                ReviewProblem::EditFailed
+            })
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_and_handoff_project_the_committed_outcome() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    league.assign(find_team("oregon").unwrap(), 201)?;
+    let store = Arc::new(Mutex::new(league));
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    let ids = ids();
+    let ctx = SubmitContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.bot_channel_id,
+        member_id: Some(UserId::new(201)),
+    };
+    let data = submit_data();
+    let action = submit_action(&data).unwrap();
+    let slots = tokio::sync::Semaphore::new(2);
+    for upload in [301, 302] {
+        assert_eq!(
+            execute_submit(&ids, ctx, action, upload, &delivery, &slots, |_| async {
+                Ok(SubmissionImage {
+                    bytes: vec![upload as u8],
+                })
+            })
+            .await?,
+            SubmitReply::Accepted
+        );
+    }
+    {
+        let posts = fake.posts.lock().unwrap();
+        assert_eq!(posts[&1000].content, "Oregon — Superseded");
+        assert!(posts[&1000].image.is_none());
+        assert!(posts[&1001].image.is_some());
+    }
+    let roles = [ids.admin_role_id];
+    let staff = StaffContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.office_channel_id,
+        channel: Some((ids.office_channel_id, ChannelType::Text)),
+        role_ids: Some(&roles),
+    };
+    assert!(matches!(
+        execute_staff(
+            &ids,
+            staff,
+            StaffAction::Unassign { team_key: "oregon" },
+            &delivery,
+            |_, _| async { panic!("unassign must not look up members") }
+        )
+        .await?,
+        StaffReply::Unassign(UnassignOutcome::Unassigned {
+            closed_submission_id: Some(_)
+        })
+    ));
+    let posts = fake.posts.lock().unwrap();
+    assert_eq!(posts[&1001].content, "Oregon — Assignment ended");
+    assert!(posts[&1001].image.is_none());
+    assert_eq!(*fake.creates.lock().unwrap(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_cleanup_does_not_prevent_replacement_or_repeat_unassign() -> anyhow::Result<()> {
+    use crate::league::review::ReviewProblem;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    league.assign(find_team("oregon").unwrap(), 201)?;
+    let store = Arc::new(Mutex::new(league));
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    let ids = ids();
+    let ctx = SubmitContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.bot_channel_id,
+        member_id: Some(UserId::new(201)),
+    };
+    let data = submit_data();
+    let action = submit_action(&data).unwrap();
+    let slots = tokio::sync::Semaphore::new(2);
+    let load = |_| async { Ok(SubmissionImage { bytes: vec![7] }) };
+    assert_eq!(
+        execute_submit(&ids, ctx, action, 301, &delivery, &slots, load).await?,
+        SubmitReply::Accepted
+    );
+    *fake.edit_failure.lock().unwrap() = Some(review::EditFailure::Unavailable);
+    assert_eq!(
+        execute_submit(&ids, ctx, action, 302, &delivery, &slots, load).await?,
+        SubmitReply::Accepted
+    );
+    let rows = submission_rows(&path)?;
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .review_entry(rows[0].id)?
+            .unwrap()
+            .problem,
+        Some(ReviewProblem::EditFailed)
+    );
+    assert!(fake.posts.lock().unwrap()[&1001].image.is_some());
+    let roles = [ids.admin_role_id];
+    let staff = StaffContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.office_channel_id,
+        channel: Some((ids.office_channel_id, ChannelType::Text)),
+        role_ids: Some(&roles),
+    };
+    let no_lookup = |_, _| async { panic!("unassign must not look up members") };
+    *fake.edit_failure.lock().unwrap() = Some(review::EditFailure::Unavailable);
+    let reply = execute_staff(
+        &ids,
+        staff,
+        StaffAction::Unassign { team_key: "oregon" },
+        &delivery,
+        no_lookup,
+    )
+    .await?;
+    assert_eq!(reply, StaffReply::UnassignedNeedsCleanup);
+    assert_eq!(
+        reply.message(),
+        "Team unassigned, but a Review Post still needs cleanup."
+    );
+    assert_eq!(
+        store
+            .lock()
+            .unwrap()
+            .review_entry(rows[1].id)?
+            .unwrap()
+            .problem,
+        Some(ReviewProblem::EditFailed)
+    );
+    assert_eq!(
+        execute_staff(
+            &ids,
+            staff,
+            StaffAction::Unassign { team_key: "oregon" },
+            &delivery,
+            no_lookup
+        )
+        .await?,
+        StaffReply::Unassign(UnassignOutcome::AlreadyUnassigned)
+    );
+    assert_eq!(*fake.creates.lock().unwrap(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_replayed_and_failed_uploads_do_not_project() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    league.assign(find_team("oregon").unwrap(), 201)?;
+    let store = Arc::new(Mutex::new(league));
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    let ids = ids();
+    let ctx = SubmitContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.bot_channel_id,
+        member_id: Some(UserId::new(201)),
+    };
+    let data = submit_data();
+    let action = submit_action(&data).unwrap();
+    let slots = tokio::sync::Semaphore::new(2);
+    let load = |_| async { Ok(SubmissionImage { bytes: vec![7] }) };
+    assert_eq!(
+        execute_submit(&ids, ctx, action, 301, &delivery, &slots, load).await?,
+        SubmitReply::Accepted
+    );
+    let calls = (
+        *fake.creates.lock().unwrap(),
+        *fake.verify_calls.lock().unwrap(),
+        *fake.edit_calls.lock().unwrap(),
+    );
+    assert_eq!(
+        execute_submit(&ids, ctx, action, 301, &delivery, &slots, load).await?,
+        SubmitReply::Replay
+    );
+    assert_eq!(
+        execute_submit(
+            &ids,
+            SubmitContext {
+                channel_id: ids.office_channel_id,
+                ..ctx
+            },
+            action,
+            302,
+            &delivery,
+            &slots,
+            load
+        )
+        .await?,
+        SubmitReply::Denied
+    );
+    rusqlite::Connection::open(&path)?.execute_batch("CREATE TRIGGER reject_submission BEFORE INSERT ON scheme_submissions BEGIN SELECT RAISE(ABORT, 'failed'); END;")?;
+    assert!(
+        execute_submit(&ids, ctx, action, 302, &delivery, &slots, load)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        (
+            *fake.creates.lock().unwrap(),
+            *fake.verify_calls.lock().unwrap(),
+            *fake.edit_calls.lock().unwrap()
+        ),
+        calls
+    );
+    assert_eq!(submission_rows(&path)?.len(), 1);
+    Ok(())
 }
 
 #[test]
@@ -571,6 +958,14 @@ async fn submit_preflight_rejects_invalid_context_team_or_assignee_before_loadin
     let mut league = League::open(&path, 100)?;
     league.assign(find_team("oregon").expect("Oregon"), 201)?;
     let league = Arc::new(Mutex::new(league));
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &league,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
     let ids = ids();
     let ctx = SubmitContext {
         guild_id: Some(ids.guild_id),
@@ -604,16 +999,7 @@ async fn submit_preflight_rejects_invalid_context_team_or_assignee_before_loadin
         },
     ] {
         assert_eq!(
-            execute_submit(
-                &ids,
-                denied,
-                action,
-                301,
-                Arc::clone(&league),
-                &slots,
-                no_load
-            )
-            .await?,
+            execute_submit(&ids, denied, action, 301, &delivery, &slots, no_load).await?,
             SubmitReply::Denied
         );
         assert!(submit_choices(&ids, denied, "oregon").is_empty());
@@ -633,7 +1019,7 @@ async fn submit_preflight_rejects_invalid_context_team_or_assignee_before_loadin
             ctx,
             submit_action(&bad_data).expect("action"),
             301,
-            Arc::clone(&league),
+            &delivery,
             &slots,
             no_load
         )
@@ -649,7 +1035,7 @@ async fn submit_preflight_rejects_invalid_context_team_or_assignee_before_loadin
             },
             action,
             301,
-            Arc::clone(&league),
+            &delivery,
             &slots,
             no_load
         )
@@ -665,7 +1051,7 @@ async fn submit_preflight_rejects_invalid_context_team_or_assignee_before_loadin
                 ..action
             },
             301,
-            Arc::clone(&league),
+            &delivery,
             &slots,
             no_load
         )
@@ -674,7 +1060,7 @@ async fn submit_preflight_rejects_invalid_context_team_or_assignee_before_loadin
     );
     let _held = slots.acquire_many(2).await?;
     assert_eq!(
-        execute_submit(&ids, ctx, action, 301, Arc::clone(&league), &slots, no_load).await?,
+        execute_submit(&ids, ctx, action, 301, &delivery, &slots, no_load).await?,
         SubmitReply::Busy
     );
     assert!(crate::league::test_support::submission_rows(&path)?.is_empty());
@@ -693,6 +1079,14 @@ async fn submit_commits_only_after_media_and_assignment_checks() -> anyhow::Resu
     let mut store = League::open(&path, 100)?;
     store.assign(find_team("oregon").expect("Oregon"), 201)?;
     let store = Arc::new(Mutex::new(store));
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
     let ids = ids();
     let ctx = SubmitContext {
         guild_id: Some(ids.guild_id),
@@ -707,20 +1101,22 @@ async fn submit_commits_only_after_media_and_assignment_checks() -> anyhow::Resu
     DynamicImage::ImageRgba8(bmp_pixels.clone()).write_to(&mut bmp, ImageFormat::Bmp)?;
     let bmp = bmp.into_inner();
     assert_eq!(
-        execute_submit(
-            &ids,
-            ctx,
-            action,
-            301,
-            Arc::clone(&store),
-            &slots,
-            |_| async { normalize_image(&bmp, None) }
-        )
+        execute_submit(&ids, ctx, action, 301, &delivery, &slots, |_| async {
+            normalize_image(&bmp, None)
+        })
         .await?,
         SubmitReply::Accepted
     );
     drop(store);
     let store = Arc::new(Mutex::new(League::open(&path, 100)?));
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
     let before = submission_rows(&path)?;
     assert_eq!(before.len(), 1);
     let pending = &before[0];
@@ -743,15 +1139,9 @@ async fn submit_commits_only_after_media_and_assignment_checks() -> anyhow::Resu
         ),
     ] {
         assert_eq!(
-            execute_submit(
-                &ids,
-                ctx,
-                action,
-                upload_id,
-                Arc::clone(&store),
-                &slots,
-                |_| async { Err(error) }
-            )
+            execute_submit(&ids, ctx, action, upload_id, &delivery, &slots, |_| async {
+                Err(error)
+            })
             .await?,
             expected
         );
@@ -759,34 +1149,20 @@ async fn submit_commits_only_after_media_and_assignment_checks() -> anyhow::Resu
         assert_eq!(submission_rows(&path)?, before);
     }
     assert_eq!(
-        execute_submit(
-            &ids,
-            ctx,
-            action,
-            301,
-            Arc::clone(&store),
-            &slots,
-            |_| async { panic!("replay loads") }
-        )
+        execute_submit(&ids, ctx, action, 301, &delivery, &slots, |_| async {
+            panic!("replay loads")
+        })
         .await?,
         SubmitReply::Replay
     );
     let mut other = League::open(&path, 100)?;
     assert_eq!(
-        execute_submit(
-            &ids,
-            ctx,
-            action,
-            306,
-            Arc::clone(&store),
-            &slots,
-            |_| async {
-                let team = find_team("oregon").expect("Oregon");
-                other.unassign(team).expect("unassign");
-                other.assign(team, 201).expect("reassign");
-                normalize_image(&bmp, None)
-            }
-        )
+        execute_submit(&ids, ctx, action, 306, &delivery, &slots, |_| async {
+            let team = find_team("oregon").expect("Oregon");
+            other.unassign(team).expect("unassign");
+            other.assign(team, 201).expect("reassign");
+            normalize_image(&bmp, None)
+        })
         .await?,
         SubmitReply::AssignmentChanged
     );

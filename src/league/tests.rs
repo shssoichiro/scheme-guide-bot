@@ -5,6 +5,107 @@ use std::{sync::Barrier, thread};
 use test_support::{assignment_rows, submission_rows};
 
 #[test]
+fn v2_upgrade_preserves_review_state_and_legacy_media() -> anyhow::Result<()> {
+    use super::review::ReviewImageFormat;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let db = Connection::open(&path)?;
+    db.execute_batch(include_str!("../../migrations/0001_team_assignments.sql"))?;
+    db.execute_batch("INSERT INTO league_settings (id, guild_id) VALUES (1, '100');")?;
+    db.execute_batch(include_str!("../../migrations/0002_scheme_submissions.sql"))?;
+    let jpeg = include_bytes!("../../tests/fixtures/static.jpg").as_slice();
+    db.execute_batch(
+        "INSERT INTO team_assignments (team_key, member_id) VALUES ('oregon', '201');",
+    )?;
+    db.execute("INSERT INTO scheme_submissions (assignment_id, upload_interaction_id, approval_threshold, status, image_format, image_bytes) VALUES (1, '301', 2, 'pending', 'jpeg', ?1)", [jpeg])?;
+    db.execute("INSERT INTO scheme_submissions (assignment_id, upload_interaction_id, approval_threshold, status, decision_at, image_format, image_bytes) VALUES (1, '302', 2, 'approved', unixepoch(), 'jpeg', ?1)", [jpeg])?;
+    db.pragma_update(None, "user_version", 2)?;
+    let original = submission_rows(&path)?;
+    assert!(League::open(&path, 101).is_err());
+    let league = League::open(&path, 100)?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        3
+    );
+    assert_eq!(submission_rows(&path)?, original);
+    let entry = league.review_entry(original[0].id)?.expect("pending");
+    assert_eq!(
+        (entry.approval_count, entry.approval_threshold, entry.post),
+        (0, 2, None)
+    );
+    let image = league.review_image(original[0].id)?.expect("image");
+    assert_eq!(image.format, ReviewImageFormat::Jpeg);
+    assert_eq!(image.bytes.as_slice(), jpeg);
+    assert!(league.review_image(original[1].id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn review_delivery_records_tracking_progress_and_problems() -> anyhow::Result<()> {
+    use super::review::{ReviewPost, ReviewProblem, ReviewStatus};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    let team = find_team("oregon").expect("Oregon");
+    league.assign(team, 201)?;
+    let assignment = league
+        .current_assignment_for(team, 201)?
+        .expect("assignment");
+    league.accept_submission(
+        team,
+        assignment,
+        201,
+        301,
+        &SubmissionImage { bytes: vec![1] },
+    )?;
+    let id = submission_rows(&path)?[0].id;
+    let db = Connection::open(&path)?;
+    db.execute(
+        "INSERT INTO submission_approvals (submission_id, admin_id) VALUES (?1, '202')",
+        [id],
+    )?;
+    let post = ReviewPost {
+        channel_id: 120,
+        message_id: 300,
+    };
+    assert!(
+        league
+            .mark_review_rendered(id, ReviewStatus::Pending)
+            .is_err()
+    );
+    league.record_review_problem(id, ReviewProblem::CreateFailed)?;
+    league.track_review_post(id, post)?;
+    league.record_review_problem(id, ReviewProblem::EditUnconfirmed)?;
+    let entry = league.review_entry(id)?.expect("entry");
+    assert_eq!(entry.approval_count, 1);
+    assert_eq!(entry.post, Some(post));
+    assert_eq!(entry.problem, Some(ReviewProblem::EditUnconfirmed));
+    league.mark_review_rendered(id, ReviewStatus::Pending)?;
+    let entry = league.review_entry(id)?.expect("entry");
+    assert_eq!(entry.rendered_status, Some(ReviewStatus::Pending));
+    assert_eq!(entry.problem, None);
+    league.forget_review_post(id)?;
+    assert_eq!(league.review_entry(id)?.expect("entry").post, None);
+    assert!(
+        league
+            .track_review_post(
+                id,
+                ReviewPost {
+                    channel_id: 0,
+                    message_id: 1
+                }
+            )
+            .is_err()
+    );
+    db.execute(
+        "UPDATE team_assignments SET member_id = '0' WHERE assignment_id = ?1",
+        [assignment],
+    )?;
+    assert!(league.review_entry(id).is_err());
+    Ok(())
+}
+
+#[test]
 fn assignments_survive_reopen_and_require_explicit_handoff() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("league.sqlite3");
@@ -23,7 +124,12 @@ fn assignments_survive_reopen_and_require_explicit_handoff() -> anyhow::Result<(
 
     let mut league = League::open(&path, 100)?;
     assert_eq!(test_support::assignment_rows(&path)?, original_rows);
-    assert_eq!(league.unassign(oregon)?, UnassignOutcome::Unassigned);
+    assert_eq!(
+        league.unassign(oregon)?,
+        UnassignOutcome::Unassigned {
+            closed_submission_id: None
+        }
+    );
     let ended_rows = test_support::assignment_rows(&path)?;
     assert_eq!(league.unassign(oregon)?, UnassignOutcome::AlreadyUnassigned);
     assert_eq!(test_support::assignment_rows(&path)?, ended_rows);
@@ -126,10 +232,13 @@ fn submission_replacement_and_handoff_are_atomic() -> anyhow::Result<()> {
         .current_assignment_for(team, 201)?
         .expect("assignment");
     let image = SubmissionImage { bytes: vec![1, 2] };
-    assert_eq!(
-        league.accept_submission(team, assignment, 201, u64::MAX, &image)?,
-        UploadOutcome::Accepted
-    );
+    let UploadOutcome::Accepted {
+        submission_id: old_id,
+        superseded_submission_id: None,
+    } = league.accept_submission(team, assignment, 201, u64::MAX, &image)?
+    else {
+        panic!("expected first accepted submission");
+    };
     assert_eq!(
         league.accept_submission(team, assignment, 201, u64::MAX, &image)?,
         UploadOutcome::Replay
@@ -148,11 +257,22 @@ fn submission_replacement_and_handoff_are_atomic() -> anyhow::Result<()> {
     assert_eq!(status, "pending");
     assert!(!league.has_upload(302)?);
     connection.execute_batch("DROP TRIGGER reject_upload")?;
+    let UploadOutcome::Accepted {
+        submission_id: new_id,
+        superseded_submission_id,
+    } = league.accept_submission(team, assignment, 201, 302, &image)?
+    else {
+        panic!("expected replacement");
+    };
+    assert_ne!(new_id, old_id);
+    assert_eq!(superseded_submission_id, Some(old_id));
+    assert_eq!(submission_rows(&path)?[1].id, new_id);
     assert_eq!(
-        league.accept_submission(team, assignment, 201, 302, &image)?,
-        UploadOutcome::Accepted
+        league.unassign(team)?,
+        UnassignOutcome::Unassigned {
+            closed_submission_id: Some(new_id)
+        }
     );
-    league.unassign(team)?;
     league.assign(team, 201)?;
     assert_eq!(
         league.accept_submission(team, assignment, 201, 303, &image)?,
@@ -187,7 +307,7 @@ fn v1_upgrade_preserves_assignments_and_binding() -> anyhow::Result<()> {
     let league = League::open(&path, 100)?;
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-        2
+        3
     );
     assert_eq!(assignment_rows(&path)?, original);
     let team = find_team("oregon").expect("Oregon");
@@ -242,15 +362,15 @@ fn replacement_survives_reopen_without_touching_approved_history() -> anyhow::Re
         })
     };
     let replacement = png(180)?;
-    assert_eq!(
+    assert!(matches!(
         league.accept_submission(team, id, 201, 301, &png(42)?)?,
-        UploadOutcome::Accepted
-    );
+        UploadOutcome::Accepted { .. }
+    ));
     db.execute("UPDATE league_settings SET approval_threshold = 2", [])?;
-    assert_eq!(
+    assert!(matches!(
         league.accept_submission(team, id, 201, 302, &replacement)?,
-        UploadOutcome::Accepted
-    );
+        UploadOutcome::Accepted { .. }
+    ));
     drop(league);
     let _league = League::open(&path, 100)?;
     let rows = submission_rows(&path)?;
@@ -367,7 +487,7 @@ fn handoff_and_acceptance_serialize_on_separate_connections() -> anyhow::Result<
     })?;
     assert!(matches!(
         result,
-        UploadOutcome::Accepted | UploadOutcome::AssignmentChanged
+        UploadOutcome::Accepted { .. } | UploadOutcome::AssignmentChanged
     ));
     assert!(
         second
@@ -383,7 +503,7 @@ fn handoff_and_acceptance_serialize_on_separate_connections() -> anyhow::Result<
         rows.iter()
             .find(|row| row.upload_id == "302")
             .map(|row| row.status.as_str()),
-        (result == UploadOutcome::Accepted).then_some("assignment_ended")
+        matches!(result, UploadOutcome::Accepted { .. }).then_some("assignment_ended")
     );
     second.unassign(team)?;
     second.assign(team, 201)?;

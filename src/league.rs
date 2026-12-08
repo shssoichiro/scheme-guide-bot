@@ -4,6 +4,8 @@ mod tests;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+pub(crate) mod review;
+
 use std::{path::Path, time::Duration};
 
 use anyhow::{Context, ensure};
@@ -29,7 +31,10 @@ pub(crate) struct SubmissionImage {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UploadOutcome {
-    Accepted,
+    Accepted {
+        submission_id: i64,
+        superseded_submission_id: Option<i64>,
+    },
     Replay,
     AssignmentChanged,
 }
@@ -43,7 +48,7 @@ pub(crate) enum AssignOutcome {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UnassignOutcome {
-    Unassigned,
+    Unassigned { closed_submission_id: Option<i64> },
     AlreadyUnassigned,
 }
 
@@ -95,7 +100,7 @@ impl League {
                     [&guild_id],
                 )?;
             }
-            1 | 2 => {
+            1..=3 => {
                 let bound_guild: String = transaction
                     .query_row(
                         "SELECT guild_id FROM league_settings WHERE id = 1",
@@ -115,10 +120,16 @@ impl League {
         }
         if version < 2 {
             transaction.execute_batch(include_str!("../migrations/0002_scheme_submissions.sql"))?;
-            transaction.pragma_update(None, "user_version", 2)?;
+        }
+        if version < 3 {
+            transaction.execute_batch(include_str!("../migrations/0003_review_delivery.sql"))?;
+            transaction.pragma_update(None, "user_version", 3)?;
         }
         transaction.prepare("SELECT approval_threshold FROM league_settings")?;
         transaction.prepare("SELECT submission_id, assignment_id, upload_interaction_id, submitted_at, approval_threshold, status, decision_at, image_format, image_bytes FROM scheme_submissions")?;
+        transaction.prepare("SELECT submission_id, channel_id, message_id, rendered_status, problem FROM review_delivery")?;
+        transaction
+            .prepare("SELECT submission_id, admin_id, approved_at FROM submission_approvals")?;
         transaction.commit()?;
         Ok(Self { connection })
     }
@@ -168,8 +179,10 @@ impl League {
             )
             .optional()?;
         let outcome = if let Some((assignment_id, ended_at)) = updated {
-            transaction.execute("UPDATE scheme_submissions SET status = 'assignment_ended', decision_at = ?1, image_format = NULL, image_bytes = NULL WHERE assignment_id = ?2 AND status = 'pending'", params![ended_at, assignment_id])?;
-            UnassignOutcome::Unassigned
+            let closed_submission_id = transaction.query_row("UPDATE scheme_submissions SET status = 'assignment_ended', decision_at = ?1, image_format = NULL, image_bytes = NULL WHERE assignment_id = ?2 AND status = 'pending' RETURNING submission_id", params![ended_at, assignment_id], |row| row.get(0)).optional()?;
+            UnassignOutcome::Unassigned {
+                closed_submission_id,
+            }
         } else {
             UnassignOutcome::AlreadyUnassigned
         };
@@ -222,9 +235,12 @@ impl League {
             [],
             |row| row.get(0),
         )?;
-        tx.execute("UPDATE scheme_submissions SET status = 'superseded', decision_at = unixepoch(), image_format = NULL, image_bytes = NULL WHERE assignment_id = ?1 AND status = 'pending'", [assignment_id])?;
-        tx.execute("INSERT INTO scheme_submissions (assignment_id, upload_interaction_id, approval_threshold, status, image_format, image_bytes) VALUES (?1, ?2, ?3, 'pending', 'png', ?4)", params![assignment_id, upload_id, threshold, image.bytes])?;
+        let superseded_submission_id = tx.query_row("UPDATE scheme_submissions SET status = 'superseded', decision_at = unixepoch(), image_format = NULL, image_bytes = NULL WHERE assignment_id = ?1 AND status = 'pending' RETURNING submission_id", [assignment_id], |row| row.get(0)).optional()?;
+        let submission_id = tx.query_row("INSERT INTO scheme_submissions (assignment_id, upload_interaction_id, approval_threshold, status, image_format, image_bytes) VALUES (?1, ?2, ?3, 'pending', 'png', ?4) RETURNING submission_id", params![assignment_id, upload_id, threshold, image.bytes], |row| row.get(0))?;
         tx.commit()?;
-        Ok(UploadOutcome::Accepted)
+        Ok(UploadOutcome::Accepted {
+            submission_id,
+            superseded_submission_id,
+        })
     }
 }

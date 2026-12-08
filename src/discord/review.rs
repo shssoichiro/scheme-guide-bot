@@ -1,0 +1,329 @@
+#[cfg(test)]
+pub(super) mod tests;
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context as _, anyhow};
+use serenity::{
+    all::{
+        ChannelId, CreateAllowedMentions, CreateAttachment, CreateMessage, EditMessage, Http,
+        HttpError, MessageId,
+    },
+    async_trait,
+};
+
+use super::{DiscordIds, check_office};
+use crate::{
+    catalog::find_team,
+    league::{
+        League,
+        review::{ReviewImage, ReviewImageFormat, ReviewPost, ReviewProblem, ReviewStatus},
+    },
+};
+
+pub(super) struct ReviewEdit {
+    pub(super) content: String,
+    pub(super) image: Option<ReviewImage>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EditFailure {
+    Missing,
+    Unavailable,
+}
+
+#[async_trait]
+pub(super) trait ReviewTransport: Sync {
+    async fn verify_office(&self) -> bool;
+    async fn create_placeholder(&self) -> Option<ReviewPost>;
+    async fn edit(&self, post: ReviewPost, change: ReviewEdit) -> Result<(), EditFailure>;
+}
+
+pub(super) struct DiscordReviewTransport<'a> {
+    pub(super) http: &'a Http,
+    pub(super) ids: &'a DiscordIds,
+}
+
+fn review_placeholder() -> CreateMessage {
+    CreateMessage::new()
+        .content("Preparing a Review Post.")
+        .allowed_mentions(CreateAllowedMentions::new())
+}
+
+fn review_edit_message(change: ReviewEdit) -> EditMessage {
+    let message = EditMessage::new()
+        .content(change.content)
+        .allowed_mentions(CreateAllowedMentions::new())
+        .embeds(Vec::new())
+        .components(Vec::new())
+        .remove_all_attachments();
+    match change.image {
+        Some(image) => {
+            let name = match image.format {
+                ReviewImageFormat::Png => "scheme-card.png",
+                ReviewImageFormat::Jpeg => "scheme-card.jpg",
+            };
+            message.new_attachment(CreateAttachment::bytes(image.bytes, name))
+        }
+        None => message,
+    }
+}
+
+fn is_missing_review_post(status: u16, code: isize) -> bool {
+    status == 404 && matches!(code, 10008 | 10003)
+}
+
+#[async_trait]
+impl ReviewTransport for DiscordReviewTransport<'_> {
+    async fn verify_office(&self) -> bool {
+        async {
+            let guild = self.ids.guild_id.to_partial_guild(self.http).await?;
+            let user = self.http.get_current_user().await?;
+            let bot = self.http.get_member(self.ids.guild_id, user.id).await?;
+            anyhow::ensure!(
+                bot.user.id == user.id && bot.user.bot,
+                "invalid bot identity"
+            );
+            let office = self
+                .http
+                .get_channel(self.ids.office_channel_id)
+                .await?
+                .guild()
+                .context("invalid Office channel")?;
+            check_office(self.ids, &guild, &bot, &office)
+        }
+        .await
+        .is_ok()
+    }
+
+    async fn create_placeholder(&self) -> Option<ReviewPost> {
+        let message = self
+            .ids
+            .office_channel_id
+            .send_message(self.http, review_placeholder())
+            .await
+            .ok()?;
+        Some(ReviewPost {
+            channel_id: message.channel_id.get(),
+            message_id: message.id.get(),
+        })
+    }
+
+    async fn edit(&self, post: ReviewPost, change: ReviewEdit) -> Result<(), EditFailure> {
+        ChannelId::new(post.channel_id)
+            .edit_message(
+                self.http,
+                MessageId::new(post.message_id),
+                review_edit_message(change),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| match error {
+                serenity::Error::Http(HttpError::UnsuccessfulRequest(response))
+                    if is_missing_review_post(
+                        response.status_code.as_u16(),
+                        response.error.code,
+                    ) =>
+                {
+                    EditFailure::Missing
+                }
+                _ => EditFailure::Unavailable,
+            })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DeliveryOutcome {
+    Updated,
+    NoPostNeeded,
+    NeedsRecovery,
+}
+
+pub(super) struct ReviewDelivery<'a, D> {
+    pub(super) league: &'a Arc<Mutex<League>>,
+    pub(super) gate: &'a tokio::sync::Mutex<()>,
+    pub(super) transport: &'a D,
+    pub(super) office_id: ChannelId,
+}
+
+impl<D: ReviewTransport> ReviewDelivery<'_, D> {
+    pub(super) async fn db<R: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut League) -> rusqlite::Result<R> + Send + 'static,
+    ) -> anyhow::Result<R> {
+        let league = Arc::clone(self.league);
+        tokio::task::spawn_blocking(move || {
+            let mut league = league
+                .lock()
+                .map_err(|_| anyhow!("League database lock poisoned"))?;
+            Ok(work(&mut league)?)
+        })
+        .await?
+    }
+
+    async fn problem(&self, id: i64, issue: ReviewProblem) -> DeliveryOutcome {
+        if self
+            .db(move |db| db.record_review_problem(id, issue))
+            .await
+            .is_err()
+        {
+            tracing::error!(submission_id = id, "review problem bookkeeping failed");
+            if issue != ReviewProblem::StorageFailed
+                && self
+                    .db(move |db| db.record_review_problem(id, ReviewProblem::StorageFailed))
+                    .await
+                    .is_err()
+            {
+                tracing::error!(submission_id = id, "review storage failure marker failed");
+            }
+        }
+        DeliveryOutcome::NeedsRecovery
+    }
+
+    async fn storage_failed(&self, id: i64) -> DeliveryOutcome {
+        tracing::error!(submission_id = id, "review bookkeeping failed");
+        self.problem(id, ReviewProblem::StorageFailed).await
+    }
+
+    pub(super) async fn project_locked(
+        &self,
+        id: i64,
+        _guard: &tokio::sync::MutexGuard<'_, ()>,
+    ) -> DeliveryOutcome {
+        let entry = match self.db(move |db| db.review_entry(id)).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return DeliveryOutcome::NoPostNeeded,
+            Err(_) => return self.storage_failed(id).await,
+        };
+        let team = find_team(&entry.team_key).map_or("Unknown Team", |team| team.name);
+        if entry.status != ReviewStatus::Pending {
+            let Some(post) = entry.post else {
+                return DeliveryOutcome::NoPostNeeded;
+            };
+            if entry.rendered_status == Some(entry.status) && entry.problem.is_none() {
+                return DeliveryOutcome::NoPostNeeded;
+            }
+            let label = match entry.status {
+                ReviewStatus::Approved => "Approved",
+                ReviewStatus::Rejected => "Rejected",
+                ReviewStatus::Superseded => "Superseded",
+                ReviewStatus::AssignmentEnded => "Assignment ended",
+                ReviewStatus::Pending => unreachable!(),
+            };
+            match self
+                .transport
+                .edit(
+                    post,
+                    ReviewEdit {
+                        content: format!("{team} — {label}"),
+                        image: None,
+                    },
+                )
+                .await
+            {
+                Ok(()) => {
+                    let status = entry.status;
+                    return if self
+                        .db(move |db| db.mark_review_rendered(id, status))
+                        .await
+                        .is_ok()
+                    {
+                        DeliveryOutcome::Updated
+                    } else {
+                        self.storage_failed(id).await
+                    };
+                }
+                Err(EditFailure::Missing) => {
+                    return if self.db(move |db| db.forget_review_post(id)).await.is_ok() {
+                        DeliveryOutcome::NoPostNeeded
+                    } else {
+                        self.storage_failed(id).await
+                    };
+                }
+                Err(EditFailure::Unavailable) => {
+                    return self.problem(id, ReviewProblem::EditFailed).await;
+                }
+            }
+        }
+
+        if entry
+            .post
+            .is_some_and(|post| post.channel_id != self.office_id.get())
+        {
+            return self
+                .problem(id, ReviewProblem::OldOfficeCleanupFailed)
+                .await;
+        }
+        let mut post = entry.post;
+        let mut existing = post.is_some();
+        loop {
+            if post.is_none() {
+                if !self.transport.verify_office().await {
+                    return self.problem(id, ReviewProblem::OfficeUnverified).await;
+                }
+                let Some(created) = self.transport.create_placeholder().await else {
+                    return self.problem(id, ReviewProblem::CreateFailed).await;
+                };
+                if created.channel_id != self.office_id.get() || created.message_id == 0 {
+                    return self.problem(id, ReviewProblem::CreateFailed).await;
+                }
+                if self
+                    .db(move |db| db.track_review_post(id, created))
+                    .await
+                    .is_err()
+                {
+                    return self.storage_failed(id).await;
+                }
+                post = Some(created);
+                existing = false;
+            }
+            let target = post.expect("tracked post");
+            let image = match self.db(move |db| db.review_image(id)).await {
+                Ok(Some(image)) => image,
+                _ => return self.storage_failed(id).await,
+            };
+            if self
+                .db(move |db| db.record_review_problem(id, ReviewProblem::EditUnconfirmed))
+                .await
+                .is_err()
+            {
+                return self.storage_failed(id).await;
+            }
+            if !self.transport.verify_office().await {
+                return self.problem(id, ReviewProblem::OfficeUnverified).await;
+            }
+            let change = ReviewEdit {
+                content: format!(
+                    "{team} — <@{}> — {}/{} approvals",
+                    entry.member_id, entry.approval_count, entry.approval_threshold
+                ),
+                image: Some(image),
+            };
+            match self.transport.edit(target, change).await {
+                Ok(()) => {
+                    return if self
+                        .db(move |db| db.mark_review_rendered(id, ReviewStatus::Pending))
+                        .await
+                        .is_ok()
+                    {
+                        DeliveryOutcome::Updated
+                    } else {
+                        self.storage_failed(id).await
+                    };
+                }
+                Err(EditFailure::Unavailable) => {
+                    return self.problem(id, ReviewProblem::EditFailed).await;
+                }
+                Err(EditFailure::Missing) => {
+                    if self.db(move |db| db.forget_review_post(id)).await.is_err() {
+                        return self.storage_failed(id).await;
+                    }
+                    if !existing {
+                        return self.problem(id, ReviewProblem::EditFailed).await;
+                    }
+                    post = None;
+                }
+            }
+        }
+    }
+}

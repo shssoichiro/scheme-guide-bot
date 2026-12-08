@@ -1,20 +1,17 @@
 use super::{
     DiscordIds,
     attachment::{DownloadTarget, MediaError, validate_attachment},
+    review::{DeliveryOutcome, ReviewDelivery, ReviewTransport},
 };
 use crate::{
     catalog::{Team, autocomplete, find_team},
-    league::{League, SubmissionImage, UploadOutcome},
+    league::{SubmissionImage, UploadOutcome},
 };
-use anyhow::anyhow;
 use serenity::all::{
     Attachment, ChannelId, CommandData, CommandDataOption, CommandDataOptionValue,
     CommandOptionType, CreateCommand, CreateCommandOption, GuildId, UserId,
 };
-use std::{
-    future::Future,
-    sync::{Arc, Mutex},
-};
+use std::future::Future;
 use tokio::sync::Semaphore;
 
 #[derive(Clone, Copy)]
@@ -33,6 +30,7 @@ pub(super) struct SubmitAction<'a> {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum SubmitReply {
     Accepted,
+    SavedNeedsRecovery,
     Replay,
     AssignmentChanged,
     Denied,
@@ -49,6 +47,9 @@ impl SubmitReply {
     pub(super) fn message(&self) -> &'static str {
         match self {
             Self::Accepted => "Scheme Card saved for review.",
+            Self::SavedNeedsRecovery => {
+                "Scheme Card saved, but its Review Post needs staff recovery."
+            }
             Self::Replay => "This upload was already processed.",
             Self::AssignmentChanged => {
                 "Your Team Assignment changed. Check the assignment and upload again."
@@ -146,7 +147,7 @@ pub(super) async fn execute_submit<F, Fut>(
     ctx: SubmitContext,
     action: SubmitAction<'_>,
     upload_id: u64,
-    league: Arc<Mutex<League>>,
+    reviews: &ReviewDelivery<'_, impl ReviewTransport>,
     slots: &Semaphore,
     load: F,
 ) -> anyhow::Result<SubmitReply>
@@ -163,17 +164,14 @@ where
     let Some(member) = ctx.member_id else {
         return Ok(SubmitReply::Denied);
     };
-    let preflight = Arc::clone(&league);
-    let (replay, assignment) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let league = preflight
-            .lock()
-            .map_err(|_| anyhow!("League database lock poisoned"))?;
-        Ok((
-            league.has_upload(upload_id)?,
-            league.current_assignment_for(team, member.get())?,
-        ))
-    })
-    .await??;
+    let (replay, assignment) = reviews
+        .db(move |league| {
+            Ok((
+                league.has_upload(upload_id)?,
+                league.current_assignment_for(team, member.get())?,
+            ))
+        })
+        .await?;
     if replay {
         return Ok(SubmitReply::Replay);
     }
@@ -194,15 +192,26 @@ where
         Err(MediaError::OutputTooLarge) => return Ok(SubmitReply::OutputTooLarge),
         Err(MediaError::ProcessingFailed) => return Ok(SubmitReply::ProcessingFailed),
     };
-    let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let mut league = league
-            .lock()
-            .map_err(|_| anyhow!("League database lock poisoned"))?;
-        Ok(league.accept_submission(team, assignment, member.get(), upload_id, &image)?)
-    })
-    .await??;
+    let guard = reviews.gate.lock().await;
+    let outcome = reviews
+        .db(move |league| {
+            league.accept_submission(team, assignment, member.get(), upload_id, &image)
+        })
+        .await?;
     Ok(match outcome {
-        UploadOutcome::Accepted => SubmitReply::Accepted,
+        UploadOutcome::Accepted {
+            submission_id,
+            superseded_submission_id,
+        } => {
+            if let Some(id) = superseded_submission_id {
+                reviews.project_locked(id, &guard).await;
+            }
+            if reviews.project_locked(submission_id, &guard).await == DeliveryOutcome::Updated {
+                SubmitReply::Accepted
+            } else {
+                SubmitReply::SavedNeedsRecovery
+            }
+        }
         UploadOutcome::Replay => SubmitReply::Replay,
         UploadOutcome::AssignmentChanged => SubmitReply::AssignmentChanged,
     })

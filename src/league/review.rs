@@ -1,0 +1,220 @@
+use rusqlite::{OptionalExtension, params};
+
+use super::League;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReviewStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Superseded,
+    AssignmentEnded,
+}
+
+impl ReviewStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Superseded => "superseded",
+            Self::AssignmentEnded => "assignment_ended",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReviewProblem {
+    OfficeUnverified,
+    CreateFailed,
+    StorageFailed,
+    EditUnconfirmed,
+    EditFailed,
+    OldOfficeCleanupFailed,
+}
+
+impl ReviewProblem {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::OfficeUnverified => "office_unverified",
+            Self::CreateFailed => "create_failed",
+            Self::StorageFailed => "storage_failed",
+            Self::EditUnconfirmed => "edit_unconfirmed",
+            Self::EditFailed => "edit_failed",
+            Self::OldOfficeCleanupFailed => "old_office_cleanup_failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReviewPost {
+    pub channel_id: u64,
+    pub message_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReviewImageFormat {
+    Png,
+    Jpeg,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReviewImage {
+    pub format: ReviewImageFormat,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ReviewEntry {
+    pub submission_id: i64,
+    pub team_key: String,
+    pub member_id: u64,
+    pub approval_threshold: i64,
+    pub approval_count: i64,
+    pub status: ReviewStatus,
+    pub post: Option<ReviewPost>,
+    pub rendered_status: Option<ReviewStatus>,
+    pub problem: Option<ReviewProblem>,
+}
+
+fn invalid(index: usize, message: &'static str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message,
+        )),
+    )
+}
+
+fn snowflake(value: &str, index: usize) -> rusqlite::Result<u64> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id != 0)
+        .ok_or_else(|| invalid(index, "invalid Discord ID"))
+}
+
+fn status(value: &str, index: usize) -> rusqlite::Result<ReviewStatus> {
+    match value {
+        "pending" => Ok(ReviewStatus::Pending),
+        "approved" => Ok(ReviewStatus::Approved),
+        "rejected" => Ok(ReviewStatus::Rejected),
+        "superseded" => Ok(ReviewStatus::Superseded),
+        "assignment_ended" => Ok(ReviewStatus::AssignmentEnded),
+        _ => Err(invalid(index, "invalid review status")),
+    }
+}
+
+fn problem(value: &str, index: usize) -> rusqlite::Result<ReviewProblem> {
+    match value {
+        "office_unverified" => Ok(ReviewProblem::OfficeUnverified),
+        "create_failed" => Ok(ReviewProblem::CreateFailed),
+        "storage_failed" => Ok(ReviewProblem::StorageFailed),
+        "edit_unconfirmed" => Ok(ReviewProblem::EditUnconfirmed),
+        "edit_failed" => Ok(ReviewProblem::EditFailed),
+        "old_office_cleanup_failed" => Ok(ReviewProblem::OldOfficeCleanupFailed),
+        _ => Err(invalid(index, "invalid review problem")),
+    }
+}
+
+impl League {
+    pub(crate) fn review_entry(&self, id: i64) -> rusqlite::Result<Option<ReviewEntry>> {
+        self.connection.query_row(
+            "SELECT s.submission_id, a.team_key, a.member_id, s.approval_threshold,
+                    (SELECT count(*) FROM submission_approvals v WHERE v.submission_id = s.submission_id),
+                    s.status, d.channel_id, d.message_id, d.rendered_status, d.problem
+             FROM scheme_submissions s JOIN team_assignments a ON a.assignment_id = s.assignment_id
+             LEFT JOIN review_delivery d ON d.submission_id = s.submission_id WHERE s.submission_id = ?1",
+            [id],
+            |row| {
+                let channel: Option<String> = row.get(6)?;
+                let message: Option<String> = row.get(7)?;
+                let post = match (channel, message) {
+                    (None, None) => None,
+                    (Some(channel), Some(message)) => Some(ReviewPost { channel_id: snowflake(&channel, 6)?, message_id: snowflake(&message, 7)? }),
+                    _ => return Err(invalid(6, "incomplete review post")),
+                };
+                let rendered: Option<String> = row.get(8)?;
+                let issue: Option<String> = row.get(9)?;
+                Ok(ReviewEntry {
+                    submission_id: row.get(0)?,
+                    team_key: row.get(1)?,
+                    member_id: snowflake(&row.get::<_, String>(2)?, 2)?,
+                    approval_threshold: row.get(3)?,
+                    approval_count: row.get(4)?,
+                    status: status(&row.get::<_, String>(5)?, 5)?,
+                    post,
+                    rendered_status: rendered.as_deref().map(|s| status(s, 8)).transpose()?,
+                    problem: issue.as_deref().map(|s| problem(s, 9)).transpose()?,
+                })
+            },
+        ).optional()
+    }
+
+    pub(crate) fn review_image(&self, id: i64) -> rusqlite::Result<Option<ReviewImage>> {
+        self.connection
+            .query_row(
+                "SELECT s.image_format, s.image_bytes FROM scheme_submissions s
+             JOIN team_assignments a ON a.assignment_id = s.assignment_id
+             WHERE s.submission_id = ?1 AND s.status = 'pending' AND a.ended_at IS NULL",
+                [id],
+                |row| {
+                    let format = match row.get::<_, String>(0)?.as_str() {
+                        "png" => ReviewImageFormat::Png,
+                        "jpeg" => ReviewImageFormat::Jpeg,
+                        _ => return Err(invalid(0, "invalid image format")),
+                    };
+                    Ok(ReviewImage {
+                        format,
+                        bytes: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub(crate) fn track_review_post(&self, id: i64, post: ReviewPost) -> rusqlite::Result<()> {
+        if post.channel_id == 0 || post.message_id == 0 {
+            return Err(invalid(0, "invalid Discord ID"));
+        }
+        let count = self.connection.execute(
+            "INSERT INTO review_delivery (submission_id, channel_id, message_id)
+             VALUES (?1, ?2, ?3) ON CONFLICT(submission_id) DO UPDATE
+             SET channel_id = excluded.channel_id, message_id = excluded.message_id, rendered_status = NULL, problem = NULL",
+            params![id, post.channel_id.to_string(), post.message_id.to_string()],
+        )?;
+        if count != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn forget_review_post(&self, id: i64) -> rusqlite::Result<()> {
+        self.connection
+            .execute("DELETE FROM review_delivery WHERE submission_id = ?1", [id])?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_review_rendered(
+        &self,
+        id: i64,
+        status: ReviewStatus,
+    ) -> rusqlite::Result<()> {
+        let count = self.connection.execute("UPDATE review_delivery SET rendered_status = ?2, problem = NULL WHERE submission_id = ?1 AND channel_id IS NOT NULL", params![id, status.as_str()])?;
+        if count != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_review_problem(
+        &self,
+        id: i64,
+        problem: ReviewProblem,
+    ) -> rusqlite::Result<()> {
+        self.connection.execute("INSERT INTO review_delivery (submission_id, problem) VALUES (?1, ?2) ON CONFLICT(submission_id) DO UPDATE SET problem = excluded.problem", params![id, problem.as_str()])?;
+        Ok(())
+    }
+}
