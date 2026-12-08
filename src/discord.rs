@@ -831,8 +831,27 @@ impl EventHandler for Handler {
             Interaction::Command(interaction) => (interaction, false),
             Interaction::Autocomplete(interaction) => (interaction, true),
             Interaction::Component(interaction) => {
-                if interaction.data.custom_id.starts_with("scheme:approve:")
-                    && self.approve(ctx.http.as_ref(), &interaction).await.is_err()
+                let result = if interaction.data.custom_id.starts_with("scheme:approve:") {
+                    self.approve(ctx.http.as_ref(), &interaction).await
+                } else if interaction.data.custom_id.starts_with("scheme:reject:") {
+                    self.open_rejection(ctx.http.as_ref(), &interaction).await
+                } else {
+                    return;
+                };
+                if result.is_err() {
+                    tracing::warn!("couldn't respond to a League interaction");
+                }
+                return;
+            }
+            Interaction::Modal(interaction) => {
+                if interaction
+                    .data
+                    .custom_id
+                    .starts_with("scheme:reject-confirm:")
+                    && self
+                        .confirm_rejection(ctx.http.as_ref(), &interaction)
+                        .await
+                        .is_err()
                 {
                     tracing::warn!("couldn't respond to a League interaction");
                 }

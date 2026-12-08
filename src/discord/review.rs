@@ -9,9 +9,11 @@ use std::{
 use anyhow::{Context as _, anyhow};
 use serenity::{
     all::{
-        ButtonStyle, ChannelId, ComponentInteraction, ComponentInteractionDataKind,
-        CreateActionRow, CreateAllowedMentions, CreateButton, CreateMessage,
-        EditInteractionResponse, EditMessage, Http, HttpError, MessageFlags, MessageId, UserId,
+        ActionRowComponent, ButtonStyle, ChannelId, ComponentInteraction,
+        ComponentInteractionDataKind, ComponentType, CreateActionRow, CreateAllowedMentions,
+        CreateButton, CreateInputText, CreateInteractionResponse, CreateMessage, CreateModal,
+        EditInteractionResponse, EditMessage, Http, HttpError, InputTextStyle, MessageFlags,
+        MessageId, ModalInteraction, UserId,
     },
     async_trait,
 };
@@ -34,21 +36,21 @@ use crate::{
 pub(super) struct ReviewEdit {
     pub(super) content: String,
     pub(super) image: Option<StoredImage>,
-    pub(super) approve_submission_id: Option<i64>,
+    pub(super) pending_submission_id: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
-struct ApprovalClick {
+struct ReviewClick {
     submission_id: i64,
     post: ReviewPost,
     reviewer_id: u64,
 }
 
-fn approval_click(
+fn review_button(
     ids: &DiscordIds,
     interaction: &ComponentInteraction,
-) -> Result<ApprovalClick, &'static str> {
-    let denied = "Only League Admins can approve in the current League Office.";
+    prefix: &str,
+) -> Option<ReviewClick> {
     let staff = StaffContext {
         guild_id: interaction.guild_id,
         channel_id: interaction.channel_id,
@@ -65,20 +67,15 @@ fn approval_click(
         || interaction.message.channel_id != interaction.channel_id
         || !matches!(interaction.data.kind, ComponentInteractionDataKind::Button)
     {
-        return Err(denied);
+        return None;
     }
-    let suffix = interaction
-        .data
-        .custom_id
-        .strip_prefix("scheme:approve:")
-        .ok_or(denied)?;
+    let suffix = interaction.data.custom_id.strip_prefix(prefix)?;
     let id = suffix
         .parse::<i64>()
         .ok()
-        .filter(|id| *id > 0 && id.to_string() == suffix)
-        .ok_or(denied)?;
-    let member = interaction.member.as_ref().ok_or(denied)?;
-    Ok(ApprovalClick {
+        .filter(|id| *id > 0 && id.to_string() == suffix)?;
+    let member = interaction.member.as_ref()?;
+    Some(ReviewClick {
         submission_id: id,
         post: ReviewPost {
             channel_id: interaction.channel_id.get(),
@@ -86,6 +83,118 @@ fn approval_click(
         },
         reviewer_id: member.user.id.get(),
     })
+}
+
+struct RejectionConfirmation {
+    submission_id: i64,
+    post: ReviewPost,
+    reason: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RejectionReceipt {
+    ClosedOrStale,
+    Rejected { needs_recovery: bool },
+}
+
+fn rejection_modal(submission_id: i64, message_id: u64) -> CreateInteractionResponse {
+    CreateInteractionResponse::Modal(
+        CreateModal::new(
+            format!("scheme:reject-confirm:{submission_id}:{message_id}"),
+            "Reject Scheme Submission",
+        )
+        .components(vec![CreateActionRow::InputText(
+            CreateInputText::new(InputTextStyle::Short, "Reason (optional)", "reason")
+                .required(false)
+                .max_length(300),
+        )]),
+    )
+}
+
+fn rejection_confirmation(
+    ids: &DiscordIds,
+    interaction: &ModalInteraction,
+) -> Result<RejectionConfirmation, &'static str> {
+    let staff = StaffContext {
+        guild_id: interaction.guild_id,
+        channel_id: interaction.channel_id,
+        channel: interaction
+            .channel
+            .as_ref()
+            .map(|channel| (channel.id, channel.kind)),
+        role_ids: interaction
+            .member
+            .as_ref()
+            .map(|member| member.roles.as_slice()),
+    };
+    if !permits_staff(ids, staff) {
+        return Err("Only League Admins can reject in the current League Office.");
+    }
+    let stale = "This Review Post is closed or no longer current.";
+    let message = interaction.message.as_ref().ok_or(stale)?;
+    if message.channel_id != interaction.channel_id {
+        return Err(stale);
+    }
+    let (submission, message_id) = interaction
+        .data
+        .custom_id
+        .strip_prefix("scheme:reject-confirm:")
+        .and_then(|s| s.split_once(':'))
+        .ok_or(stale)?;
+    let submission_id = submission
+        .parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0 && id.to_string() == submission)
+        .ok_or(stale)?;
+    let message_id = message_id
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id > 0 && id.to_string() == message_id)
+        .ok_or(stale)?;
+    if message.id.get() != message_id {
+        return Err(stale);
+    }
+    let malformed = "Couldn't read the rejection form. Open Reject again.";
+    let [row] = interaction.data.components.as_slice() else {
+        return Err(malformed);
+    };
+    let [ActionRowComponent::InputText(input)] = row.components.as_slice() else {
+        return Err(malformed);
+    };
+    if row.kind != ComponentType::ActionRow || input.custom_id != "reason" {
+        return Err(malformed);
+    }
+    let reason = input.value.as_deref().unwrap_or("");
+    if reason.chars().count() > 300 {
+        return Err("Keep the rejection reason to 300 characters or fewer.");
+    }
+    let reason = reason.trim();
+    Ok(RejectionConfirmation {
+        submission_id,
+        post: ReviewPost {
+            channel_id: interaction.channel_id.get(),
+            message_id,
+        },
+        reason: (!reason.is_empty()).then(|| reason.to_owned()),
+    })
+}
+
+async fn execute_reject(
+    confirmation: RejectionConfirmation,
+    reviews: &ReviewDelivery<'_, impl ReviewTransport>,
+) -> anyhow::Result<RejectionReceipt> {
+    let guard = reviews.gate.lock().await;
+    let id = confirmation.submission_id;
+    let post = confirmation.post;
+    let Some(recipient) = reviews.db(move |db| db.reject_submission(id, post)).await? else {
+        return Ok(RejectionReceipt::ClosedOrStale);
+    };
+    let needs_recovery = reviews.project_locked(id, &guard).await == DeliveryOutcome::NeedsRecovery;
+    drop(guard);
+    reviews
+        .notify_decision(id, &recipient, "rejected", confirmation.reason.as_deref())
+        .await;
+    Ok(RejectionReceipt::Rejected { needs_recovery })
 }
 
 struct ApprovalReceipt {
@@ -117,7 +226,7 @@ impl ApprovalReceipt {
 }
 
 async fn execute_approve(
-    click: ApprovalClick,
+    click: ReviewClick,
     reviews: &ReviewDelivery<'_, impl ReviewTransport>,
 ) -> anyhow::Result<ApprovalReceipt> {
     let guard = reviews.gate.lock().await;
@@ -150,11 +259,16 @@ impl Handler {
         http: &Http,
         interaction: &ComponentInteraction,
     ) -> serenity::Result<()> {
-        let click = match approval_click(&self.ids, interaction) {
-            Ok(click) => click,
-            Err(message) => {
+        let click = match review_button(&self.ids, interaction, "scheme:approve:") {
+            Some(click) => click,
+            None => {
                 return interaction
-                    .create_response(http, private_message(message))
+                    .create_response(
+                        http,
+                        private_message(
+                            "Only League Admins can approve in the current League Office.",
+                        ),
+                    )
                     .await;
             }
         };
@@ -175,6 +289,71 @@ impl Handler {
             Err(_) => {
                 tracing::error!("Scheme approval database operation failed");
                 "Couldn't save the approval. Try again.".to_owned()
+            }
+        };
+        interaction
+            .edit_response(
+                http,
+                EditInteractionResponse::new()
+                    .content(message)
+                    .allowed_mentions(CreateAllowedMentions::new()),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn open_rejection(
+        &self,
+        http: &Http,
+        interaction: &ComponentInteraction,
+    ) -> serenity::Result<()> {
+        let response = match review_button(&self.ids, interaction, "scheme:reject:") {
+            Some(click) => rejection_modal(click.submission_id, click.post.message_id),
+            None => private_message("Only League Admins can reject in the current League Office."),
+        };
+        interaction.create_response(http, response).await
+    }
+
+    pub(super) async fn confirm_rejection(
+        &self,
+        http: &Http,
+        interaction: &ModalInteraction,
+    ) -> serenity::Result<()> {
+        let confirmation = match rejection_confirmation(&self.ids, interaction) {
+            Ok(confirmation) => confirmation,
+            Err(message) => {
+                return interaction
+                    .create_response(http, private_message(message))
+                    .await;
+            }
+        };
+        interaction.defer_ephemeral(http).await?;
+        let transport = DiscordReviewTransport {
+            http,
+            non_retrying_http: &self.non_retrying_http,
+            ids: &self.ids,
+        };
+        let reviews = ReviewDelivery {
+            league: &self.league,
+            gate: &self.review_gate,
+            transport: &transport,
+            office_id: self.ids.office_channel_id,
+        };
+        let message = match execute_reject(confirmation, &reviews).await {
+            Ok(RejectionReceipt::ClosedOrStale) => {
+                "This Review Post is closed or no longer current."
+            }
+            Ok(RejectionReceipt::Rejected {
+                needs_recovery: false,
+            }) => "Scheme Submission rejected.",
+            Ok(RejectionReceipt::Rejected {
+                needs_recovery: true,
+            }) => {
+                "Scheme Submission rejected. The Review Post needs recovery; use /league review team."
+            }
+            Err(_) => {
+                tracing::error!("Scheme rejection database operation failed");
+                "Couldn't save the rejection. Try again."
             }
         };
         interaction
@@ -270,11 +449,14 @@ fn review_edit_message(change: ReviewEdit) -> EditMessage {
     match change.image {
         Some(image) => {
             let message = message.new_attachment(scheme_card_attachment(image));
-            if let Some(id) = change.approve_submission_id.filter(|id| *id > 0) {
+            if let Some(id) = change.pending_submission_id.filter(|id| *id > 0) {
                 message.components(vec![CreateActionRow::Buttons(vec![
                     CreateButton::new(format!("scheme:approve:{id}"))
                         .label("Approve")
                         .style(ButtonStyle::Primary),
+                    CreateButton::new(format!("scheme:reject:{id}"))
+                        .label("Reject")
+                        .style(ButtonStyle::Danger),
                 ])])
             } else {
                 message
@@ -538,7 +720,7 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
                             format!("{team} — {label}")
                         },
                         image: None,
-                        approve_submission_id: None,
+                        pending_submission_id: None,
                     },
                 )
                 .await
@@ -588,7 +770,7 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
                     ReviewEdit {
                         content,
                         image: None,
-                        approve_submission_id: None,
+                        pending_submission_id: None,
                     },
                 )
                 .await
@@ -668,7 +850,7 @@ impl<D: ReviewTransport> ReviewDelivery<'_, D> {
                     entry.member_id, entry.approval_count, entry.approval_threshold
                 ),
                 image: Some(image),
-                approve_submission_id: Some(id),
+                pending_submission_id: Some(id),
             };
             match self.edit(target, change).await {
                 Ok(()) => {

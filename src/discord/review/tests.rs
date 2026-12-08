@@ -35,13 +35,413 @@ fn approval_ids() -> DiscordIds {
     }
 }
 
+fn rejection_fixture(value: &str) -> serde_json::Value {
+    let mut modal = approval_fixture(1);
+    modal["data"] = serde_json::json!({
+        "custom_id": "scheme:reject-confirm:1:1000",
+        "components": [{"type":1,"components":[{"type":4,"custom_id":"reason","value":value}]}]
+    });
+    modal
+}
+
+#[test]
+fn rejection_form_requires_current_office_role_and_origin() -> anyhow::Result<()> {
+    use serenity::all::{ComponentInteraction, ModalInteraction};
+    let ids = approval_ids();
+    let mut button = approval_fixture(1);
+    button["data"]["custom_id"] = serde_json::json!("scheme:reject:1");
+    let click = review_button(
+        &ids,
+        &serde_json::from_value::<ComponentInteraction>(button.clone())?,
+        "scheme:reject:",
+    )
+    .unwrap();
+    let payload =
+        serde_json::to_value(rejection_modal(click.submission_id, click.post.message_id))?;
+    assert_eq!(payload["type"], 9);
+    assert_eq!(payload["data"]["custom_id"], "scheme:reject-confirm:1:1000");
+    let input = &payload["data"]["components"][0]["components"][0];
+    assert_eq!(input["custom_id"], "reason");
+    assert_eq!(input["required"], false);
+    assert_eq!(input["max_length"], 300);
+    button["data"]["component_type"] = serde_json::json!(3);
+    button["data"]["values"] = serde_json::json!([]);
+    assert!(
+        review_button(
+            &ids,
+            &serde_json::from_value::<ComponentInteraction>(button)?,
+            "scheme:reject:"
+        )
+        .is_none()
+    );
+
+    for (value, expected) in [
+        ("  Update the formation  ", Some("Update the formation")),
+        ("", None),
+        ("  \t ", None),
+    ] {
+        let modal: ModalInteraction = serde_json::from_value(rejection_fixture(value))?;
+        let confirmed = rejection_confirmation(&ids, &modal).map_err(anyhow::Error::msg)?;
+        assert_eq!(confirmed.reason.as_deref(), expected);
+    }
+    let modal: ModalInteraction = serde_json::from_value(rejection_fixture(&"x".repeat(300)))?;
+    assert!(rejection_confirmation(&ids, &modal).is_ok());
+    let mut invalid = Vec::new();
+    let valid = rejection_fixture("reason");
+    for (key, value) in [
+        ("guild_id", serde_json::json!("101")),
+        ("guild_id", serde_json::Value::Null),
+        ("member", serde_json::Value::Null),
+        ("channel", serde_json::json!({"id":"120","type":11})),
+        ("message", serde_json::Value::Null),
+    ] {
+        let mut v = valid.clone();
+        v[key] = value;
+        invalid.push(v);
+    }
+    let mut v = valid.clone();
+    v["member"]["roles"] = serde_json::json!([]);
+    v["member"]["permissions"] = serde_json::json!("8");
+    invalid.push(v);
+    let mut v = valid.clone();
+    v["channel_id"] = serde_json::json!("121");
+    v["channel"]["id"] = serde_json::json!("121");
+    invalid.push(v);
+    let mut v = valid.clone();
+    v["message"]["channel_id"] = serde_json::json!("121");
+    invalid.push(v);
+    let mut v = valid.clone();
+    v["message"]["id"] = serde_json::json!("1001");
+    invalid.push(v);
+    for suffix in [
+        "0:1000",
+        "01:1000",
+        "9223372036854775808:1000",
+        "1:0",
+        "1:01000",
+        "1:18446744073709551616",
+    ] {
+        let mut v = valid.clone();
+        v["data"]["custom_id"] = serde_json::json!(format!("scheme:reject-confirm:{suffix}"));
+        invalid.push(v);
+    }
+    let mut v = valid.clone();
+    v["data"]["components"][0]["type"] = serde_json::json!(2);
+    invalid.push(v);
+    let mut v = valid.clone();
+    v["data"]["components"][0]["components"][0]["custom_id"] = serde_json::json!("other");
+    invalid.push(v);
+    let mut v = valid.clone();
+    v["data"]["components"][0]["components"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"type":4,"custom_id":"reason","value":"again"}));
+    invalid.push(v);
+    invalid.push(rejection_fixture(&"x".repeat(301)));
+    for v in invalid {
+        let modal: ModalInteraction = serde_json::from_value(v)?;
+        assert!(rejection_confirmation(&ids, &modal).is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejection_race_sends_only_the_committed_outcome() -> anyhow::Result<()> {
+    for approval_first in [true, false] {
+        let (_dir, league, id) = fixture()?;
+        let fake = Fake::default();
+        let gate = tokio::sync::Mutex::new(());
+        let delivery = ReviewDelivery {
+            league: &league,
+            gate: &gate,
+            transport: &fake,
+            office_id: ChannelId::new(120),
+        };
+        assert_eq!(
+            delivery.project_locked(id, &gate.lock().await).await,
+            DeliveryOutcome::Updated
+        );
+        let post = ReviewPost {
+            channel_id: 120,
+            message_id: 1000,
+        };
+        let click = ReviewClick {
+            submission_id: id,
+            post,
+            reviewer_id: 203,
+        };
+        let confirmation = || RejectionConfirmation {
+            submission_id: id,
+            post,
+            reason: None,
+        };
+        let (approval, rejection) = if approval_first {
+            tokio::try_join!(
+                biased;
+                execute_approve(click, &delivery),
+                execute_reject(confirmation(), &delivery)
+            )?
+        } else {
+            let (rejection, approval) = tokio::try_join!(
+                biased;
+                execute_reject(confirmation(), &delivery),
+                execute_approve(click, &delivery)
+            )?;
+            (approval, rejection)
+        };
+        let status = league.lock().unwrap().review_entry(id)?.unwrap().status;
+        let expected_dm = if approval_first {
+            assert_eq!(status, ReviewStatus::Approved);
+            assert!(matches!(approval.outcome, ApprovalOutcome::Approved(_)));
+            assert_eq!(rejection, RejectionReceipt::ClosedOrStale);
+            "Oregon — Scheme Submission approved."
+        } else {
+            assert_eq!(status, ReviewStatus::Rejected);
+            assert_eq!(approval.outcome, ApprovalOutcome::ClosedOrStale);
+            assert!(matches!(rejection, RejectionReceipt::Rejected { .. }));
+            "Oregon — Scheme Submission rejected."
+        };
+        {
+            let dms = fake.dms.lock().unwrap();
+            assert_eq!(dms.len(), 1);
+            assert_eq!(
+                (dms[0].0, dms[0].1["content"].as_str()),
+                (201, Some(expected_dm))
+            );
+        }
+        if status == ReviewStatus::Approved {
+            assert!(matches!(
+                execute_reject(confirmation(), &delivery).await?,
+                RejectionReceipt::ClosedOrStale
+            ));
+        } else {
+            assert_eq!(
+                execute_approve(click, &delivery).await?.outcome,
+                ApprovalOutcome::ClosedOrStale
+            );
+        }
+        assert_eq!(fake.dms.lock().unwrap().len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejection_delivery_failures_leave_lookup_and_recovery_intact() -> anyhow::Result<()> {
+    use crate::league::review::ActiveSchemeCard;
+    use tracing::instrument::WithSubscriber;
+
+    let (dir, league, first) = fixture()?;
+    let team = find_team("oregon").unwrap();
+    let old_post = ReviewPost {
+        channel_id: 120,
+        message_id: 999,
+    };
+    let b = {
+        let mut db = league.lock().unwrap();
+        db.track_review_post(first, old_post)?;
+        assert!(matches!(
+            db.approve_submission(first, old_post, 203)?,
+            ApprovalOutcome::Approved(_)
+        ));
+        let assignment = db.current_assignment_for(team, 201)?.unwrap();
+        let crate::league::UploadOutcome::Accepted { submission_id, .. } = db.accept_submission(
+            team,
+            assignment,
+            201,
+            302,
+            &SubmissionImage {
+                bytes: b"fixture-image-marker".to_vec(),
+            },
+        )?
+        else {
+            panic!("expected submission")
+        };
+        submission_id
+    };
+    let fake = Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &league,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    assert_eq!(
+        delivery.project_locked(b, &gate.lock().await).await,
+        DeliveryOutcome::Updated
+    );
+    *fake.edit_failure.lock().unwrap() = Some(EditFailure::Unavailable);
+    *fake.dm_failure.lock().unwrap() = Some(DecisionDmFailure::Discord {
+        status: 403,
+        code: 50007,
+    });
+    let mut value = rejection_fixture("@everyone fixture-only https://example.invalid/card");
+    value["data"]["custom_id"] = serde_json::json!(format!("scheme:reject-confirm:{b}:1000"));
+    value["member"]["user"]["id"] = serde_json::json!("201");
+    let modal = serde_json::from_value(value)?;
+    let confirmation =
+        || rejection_confirmation(&approval_ids(), &modal).map_err(anyhow::Error::msg);
+    let log = tempfile::NamedTempFile::new()?;
+    let writer = log.reopen()?;
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let receipt = execute_reject(confirmation()?, &delivery)
+        .with_subscriber(subscriber)
+        .await?;
+    assert!(matches!(
+        receipt,
+        RejectionReceipt::Rejected {
+            needs_recovery: true
+        }
+    ));
+    {
+        let db = league.lock().unwrap();
+        let entry = db.review_entry(b)?.unwrap();
+        assert_eq!(entry.status, ReviewStatus::Rejected);
+        assert_eq!(entry.problem, Some(ReviewProblem::EditFailed));
+        assert!(db.review_image(b)?.is_none());
+        assert_eq!(
+            db.active_scheme_card(team)?,
+            ActiveSchemeCard::Available(StoredImage {
+                format: StoredImageFormat::Png,
+                bytes: vec![1, 2, 3]
+            })
+        );
+    }
+    {
+        let dms = fake.dms.lock().unwrap();
+        assert_eq!(dms.len(), 1);
+        assert_eq!(dms[0].0, 201);
+        assert!(
+            dms[0].1["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("\nReason: @everyone fixture-only https://example.invalid/card")
+        );
+        assert_eq!(dms[0].1["attachments"], serde_json::json!([]));
+        assert_eq!(dms[0].1["allowed_mentions"]["parse"], serde_json::json!([]));
+        assert_eq!(dms[0].1["flags"].as_u64().unwrap() & 4, 4);
+    }
+    let logs = std::fs::read_to_string(log.path())?;
+    assert!(logs.contains("Scheme decision DM failed"));
+    assert!(logs.contains(&format!("submission_id={b}")));
+    assert!(logs.contains("50007"));
+    for secret in [
+        "fixture-only",
+        "https://example.invalid/card",
+        "fixture-image-marker",
+        &format!("{:?}", b"fixture-image-marker".to_vec()),
+    ] {
+        assert!(!logs.contains(secret));
+    }
+    assert_eq!(
+        execute_reject(confirmation()?, &delivery).await?,
+        RejectionReceipt::ClosedOrStale
+    );
+    delivery.recover_team(team).await?;
+    assert_eq!(fake.dms.lock().unwrap().len(), 1);
+    assert_eq!(*fake.creates.lock().unwrap(), 1);
+    let posts = fake.posts.lock().unwrap();
+    let post = &posts[&1000];
+    assert!(post.image.is_none());
+    assert_eq!(post.pending_submission_id, None);
+    let payload = serde_json::to_value(review_edit_message(ReviewEdit {
+        content: post.content.clone(),
+        image: post.image.as_ref().map(|image| StoredImage {
+            bytes: image.bytes.clone(),
+            format: image.format,
+        }),
+        pending_submission_id: post.pending_submission_id,
+    }))?;
+    assert_eq!(payload["content"], "Oregon — Rejected");
+    for key in ["attachments", "embeds", "components"] {
+        assert_eq!(payload[key], serde_json::json!([]));
+    }
+    drop(posts);
+    drop(dir);
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejection_keeps_uncertain_preview_tracked() -> anyhow::Result<()> {
+    let (dir, league, id) = fixture()?;
+    let fake = Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &league,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    *fake.delay_preview.lock().unwrap() = true;
+    assert_eq!(
+        delivery.project_locked(id, &gate.lock().await).await,
+        DeliveryOutcome::NeedsRecovery
+    );
+    let post = league
+        .lock()
+        .unwrap()
+        .review_entry(id)?
+        .unwrap()
+        .post
+        .unwrap();
+    assert_eq!(
+        execute_reject(
+            RejectionConfirmation {
+                submission_id: id,
+                post,
+                reason: None
+            },
+            &delivery
+        )
+        .await?,
+        RejectionReceipt::Rejected {
+            needs_recovery: true
+        }
+    );
+    assert_eq!(
+        fake.posts.lock().unwrap()[&post.message_id].content,
+        "Oregon — Rejected"
+    );
+    let late = fake.late_preview.lock().unwrap().take().unwrap();
+    fake.posts.lock().unwrap().insert(post.message_id, late);
+    drop(delivery);
+    drop(league);
+    let league = Arc::new(Mutex::new(League::open(
+        &dir.path().join("league.sqlite3"),
+        100,
+    )?));
+    let delivery = ReviewDelivery {
+        league: &league,
+        gate: &gate,
+        transport: &fake,
+        office_id: ChannelId::new(120),
+    };
+    let team = find_team("oregon").unwrap();
+    delivery.recover_team(team).await?;
+    let entry = league.lock().unwrap().review_entry(id)?.unwrap();
+    assert_eq!(entry.post, Some(post));
+    assert_eq!(entry.problem, Some(ReviewProblem::EditUnconfirmed));
+    assert!(fake.posts.lock().unwrap()[&post.message_id].image.is_none());
+    assert_eq!(fake.dms.lock().unwrap().len(), 1);
+    fake.posts.lock().unwrap().remove(&post.message_id);
+    delivery.recover_team(team).await?;
+    assert_eq!(league.lock().unwrap().review_entry(id)?.unwrap().post, None);
+    assert_eq!(*fake.creates.lock().unwrap(), 1);
+    assert_eq!(fake.dms.lock().unwrap().len(), 1);
+    Ok(())
+}
+
 #[test]
 fn approval_click_requires_current_office_and_role() -> anyhow::Result<()> {
     use serenity::all::ComponentInteraction;
     let ids = approval_ids();
     let valid = approval_fixture(1);
     let interaction: ComponentInteraction = serde_json::from_value(valid.clone())?;
-    let click = approval_click(&ids, &interaction).expect("valid control");
+    let click = review_button(&ids, &interaction, "scheme:approve:").expect("valid control");
     assert_eq!(
         (
             click.submission_id,
@@ -90,7 +490,7 @@ fn approval_click_requires_current_office_and_role() -> anyhow::Result<()> {
     }
     for payload in invalid {
         let interaction: ComponentInteraction = serde_json::from_value(payload)?;
-        assert!(approval_click(&ids, &interaction).is_err());
+        assert!(review_button(&ids, &interaction, "scheme:approve:").is_none());
     }
     let response = serde_json::to_value(crate::discord::private_message("Denied"))?;
     assert_eq!(response["type"], 4);
@@ -132,7 +532,7 @@ async fn approval_projects_progress_and_keeps_prior_votes_after_role_removal() -
                 bytes: image.bytes.clone(),
                 format: image.format,
             }),
-            approve_submission_id: pending.approve_submission_id,
+            pending_submission_id: pending.pending_submission_id,
         }))?
     };
     assert_eq!(payload["attachments"][0]["filename"], "scheme-card.png");
@@ -140,11 +540,15 @@ async fn approval_projects_progress_and_keeps_prior_votes_after_role_removal() -
     assert_eq!(button["type"], 2);
     assert_eq!(button["label"], "Approve");
     assert_eq!(button["custom_id"], format!("scheme:approve:{id}"));
+    let reject = &payload["components"][0]["components"][1];
+    assert_eq!(reject["label"], "Reject");
+    assert_eq!(reject["custom_id"], format!("scheme:reject:{id}"));
+    assert_eq!(reject["style"], 4);
     let post = ReviewPost {
         channel_id: 120,
         message_id: 1000,
     };
-    let click = |reviewer_id| ApprovalClick {
+    let click = |reviewer_id| ReviewClick {
         submission_id: id,
         post,
         reviewer_id,
@@ -173,7 +577,14 @@ async fn approval_projects_progress_and_keeps_prior_votes_after_role_removal() -
     assert!(fake.dms.lock().unwrap().is_empty());
     let mut removed = approval_fixture(id);
     removed["member"]["roles"] = serde_json::json!([]);
-    assert!(approval_click(&approval_ids(), &serde_json::from_value(removed)?).is_err());
+    assert!(
+        review_button(
+            &approval_ids(),
+            &serde_json::from_value(removed)?,
+            "scheme:approve:"
+        )
+        .is_none()
+    );
     assert_eq!(
         execute_approve(click(203), &delivery).await?.outcome,
         ApprovalOutcome::Approved(DecisionRecipient {
@@ -197,14 +608,14 @@ async fn approval_projects_progress_and_keeps_prior_votes_after_role_removal() -
     drop(dms);
     let closed = &fake.posts.lock().unwrap()[&1000];
     assert!(closed.image.is_none());
-    assert_eq!(closed.approve_submission_id, None);
+    assert_eq!(closed.pending_submission_id, None);
     let payload = serde_json::to_value(review_edit_message(ReviewEdit {
         content: closed.content.clone(),
         image: closed.image.as_ref().map(|image| StoredImage {
             bytes: image.bytes.clone(),
             format: image.format,
         }),
-        approve_submission_id: closed.approve_submission_id,
+        pending_submission_id: closed.pending_submission_id,
     }))?;
     assert_eq!(payload["content"], "Oregon — Approved (2/2 approvals)");
     for key in ["attachments", "embeds", "components"] {
@@ -236,7 +647,7 @@ async fn failed_approval_edit_keeps_card_and_recovers() -> anyhow::Result<()> {
         status: 403,
         code: 50007,
     });
-    let click = ApprovalClick {
+    let click = ReviewClick {
         submission_id: id,
         post: ReviewPost {
             channel_id: 120,
@@ -264,7 +675,7 @@ async fn failed_approval_edit_keeps_card_and_recovers() -> anyhow::Result<()> {
     assert_eq!(fake.dms.lock().unwrap().len(), 1);
     let posts = fake.posts.lock().unwrap();
     assert!(posts[&1000].image.is_none());
-    assert_eq!(posts[&1000].approve_submission_id, None);
+    assert_eq!(posts[&1000].pending_submission_id, None);
     Ok(())
 }
 
@@ -286,7 +697,7 @@ async fn approval_releases_gate_before_timed_out_dm() -> anyhow::Result<()> {
     let entered = Arc::new(tokio::sync::Barrier::new(2));
     *fake.pause_dm.lock().unwrap() = Some(entered.clone());
     let approval = execute_approve(
-        ApprovalClick {
+        ReviewClick {
             submission_id: id,
             post: ReviewPost {
                 channel_id: 120,
@@ -306,9 +717,17 @@ async fn approval_releases_gate_before_timed_out_dm() -> anyhow::Result<()> {
         league.lock().unwrap().review_entry(id)?.unwrap().status,
         ReviewStatus::Approved
     );
-    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::advance(Duration::from_millis(4_999)).await;
+    tokio::select! {
+        biased;
+        _ = &mut approval => panic!("DM timed out before five seconds"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tokio::time::advance(Duration::from_millis(1)).await;
     assert!(matches!(
-        approval.await?.outcome,
+        tokio::time::timeout(Duration::from_millis(1), &mut approval)
+            .await??
+            .outcome,
         ApprovalOutcome::Approved(_)
     ));
     assert_eq!(fake.dms.lock().unwrap().len(), 1);
@@ -336,7 +755,7 @@ async fn failed_approval_transaction_does_not_notify() -> anyhow::Result<()> {
     )?;
     assert!(
         execute_approve(
-            ApprovalClick {
+            ReviewClick {
                 submission_id: id,
                 post: ReviewPost {
                     channel_id: 120,
@@ -361,124 +780,130 @@ async fn failed_approval_transaction_does_not_notify() -> anyhow::Result<()> {
 async fn decision_dm_rate_limit_does_not_retry() -> anyhow::Result<()> {
     use std::io::{Read, Write};
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let address = listener.local_addr()?;
-    listener.set_nonblocking(true)?;
-    let decoy = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let decoy_address = decoy.local_addr()?;
-    decoy.set_nonblocking(true)?;
-    let (finished, stop) = std::sync::mpsc::channel::<()>();
-    let server = std::thread::spawn(move || -> anyhow::Result<(usize, usize)> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(4);
-        let mut count = 0;
-        let mut decoy_count = 0;
-        while std::time::Instant::now() < deadline {
-            match decoy.accept() {
-                Ok((mut stream, _)) => {
-                    decoy_count += 1;
-                    let body = r#"{"message":"wrong client","code":0}"#;
-                    write!(
-                        stream,
-                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )?;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(error) => return Err(error.into()),
-            }
-            let (mut stream, _) = match listener.accept() {
-                Ok(connection) => connection,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if stop.try_recv().is_ok() {
-                        break;
+    for retry_after in [0, 60] {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let decoy = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let decoy_address = decoy.local_addr()?;
+        decoy.set_nonblocking(true)?;
+        let (finished, stop) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || -> anyhow::Result<(usize, usize)> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            let mut count = 0;
+            let mut decoy_count = 0;
+            while std::time::Instant::now() < deadline {
+                match decoy.accept() {
+                    Ok((mut stream, _)) => {
+                        decoy_count += 1;
+                        let body = r#"{"message":"wrong client","code":0}"#;
+                        write!(
+                            stream,
+                            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )?;
                     }
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => return Err(error.into()),
-            };
-            stream.set_nonblocking(false)?;
-            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-            let mut request = Vec::new();
-            let end = loop {
-                let mut buf = [0; 4096];
-                let n = stream.read(&mut buf)?;
-                anyhow::ensure!(n > 0, "request ended before headers");
-                request.extend_from_slice(&buf[..n]);
-                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break end + 4;
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if stop.try_recv().is_ok() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut request = Vec::new();
+                let end = loop {
+                    let mut buf = [0; 4096];
+                    let n = stream.read(&mut buf)?;
+                    anyhow::ensure!(n > 0, "request ended before headers");
+                    request.extend_from_slice(&buf[..n]);
+                    if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                };
+                let headers = std::str::from_utf8(&request[..end])?.to_owned();
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                while request.len() < end + length {
+                    let mut buf = [0; 4096];
+                    let n = stream.read(&mut buf)?;
+                    anyhow::ensure!(n > 0, "request ended before body");
+                    request.extend_from_slice(&buf[..n]);
                 }
-            };
-            let headers = std::str::from_utf8(&request[..end])?.to_owned();
-            let length: usize = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse().unwrap())
-                })
-                .unwrap_or(0);
-            while request.len() < end + length {
-                let mut buf = [0; 4096];
-                let n = stream.read(&mut buf)?;
-                anyhow::ensure!(n > 0, "request ended before body");
-                request.extend_from_slice(&buf[..n]);
+                let (status, extra, body) = if headers
+                    .starts_with("POST /api/v10/users/@me/channels")
+                {
+                    let channel_body: serde_json::Value =
+                        serde_json::from_slice(&request[end..end + length])?;
+                    assert_eq!(channel_body["recipient_id"], "201");
+                    let mut user = serenity::all::User::default();
+                    user.id = serenity::all::UserId::new(201);
+                    (
+                        "200 OK",
+                        String::new(),
+                        serde_json::json!({"id":"777","type":1,"recipients":[user]}).to_string(),
+                    )
+                } else {
+                    assert!(headers.starts_with("POST /api/v10/channels/777/messages"));
+                    count += 1;
+                    (
+                        "429 Too Many Requests",
+                        format!("Retry-After: {retry_after}\r\nX-RateLimit-Global: true\r\n"),
+                        r#"{"message":"rate limited","code":0}"#.to_owned(),
+                    )
+                };
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
             }
-            let (status, extra, body) = if headers.starts_with("POST /api/v10/users/@me/channels") {
-                let channel_body: serde_json::Value =
-                    serde_json::from_slice(&request[end..end + length])?;
-                assert_eq!(channel_body["recipient_id"], "201");
-                let mut user = serenity::all::User::default();
-                user.id = serenity::all::UserId::new(201);
-                (
-                    "200 OK",
-                    "",
-                    serde_json::json!({"id":"777","type":1,"recipients":[user]}).to_string(),
-                )
-            } else {
-                assert!(headers.starts_with("POST /api/v10/channels/777/messages"));
-                count += 1;
-                (
-                    "429 Too Many Requests",
-                    "Retry-After: 0\r\nX-RateLimit-Global: true\r\n",
-                    r#"{"message":"rate limited","code":0}"#.to_owned(),
-                )
-            };
-            write!(
-                stream,
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
-                body.len()
-            )?;
-        }
-        Ok((count, decoy_count))
-    });
-    let mut http = non_retrying_http("test-token", reqwest::Client::builder().no_proxy())?;
-    http.proxy = Some(format!("http://{address}"));
-    let mut ordinary = non_retrying_http("test-token", reqwest::Client::builder().no_proxy())?;
-    ordinary.proxy = Some(format!("http://{decoy_address}"));
-    let ids = approval_ids();
-    let transport = DiscordReviewTransport {
-        http: &ordinary,
-        non_retrying_http: &http,
-        ids: &ids,
-    };
-    let result = tokio::time::timeout(
-        Duration::from_secs(2),
-        transport.send_decision_dm(201, decision_dm_message("oregon", "approved", None)),
-    )
-    .await;
-    let _ = finished.send(());
-    let (message_post_count, decoy_count) = server.join().unwrap()?;
-    let result = result?;
-    assert_eq!(
-        result,
-        Err(DecisionDmFailure::Discord {
-            status: 429,
-            code: 0
-        })
-    );
-    assert_eq!(message_post_count, 1);
-    assert_eq!(decoy_count, 0);
+            Ok((count, decoy_count))
+        });
+        let mut http = non_retrying_http("test-token", reqwest::Client::builder().no_proxy())?;
+        assert!(http.ratelimiter.is_none());
+        http.proxy = Some(format!("http://{address}"));
+        let mut ordinary = non_retrying_http("test-token", reqwest::Client::builder().no_proxy())?;
+        assert!(ordinary.ratelimiter.is_none());
+        ordinary.proxy = Some(format!("http://{decoy_address}"));
+        let ids = approval_ids();
+        let transport = DiscordReviewTransport {
+            http: &ordinary,
+            non_retrying_http: &http,
+            ids: &ids,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            transport.send_decision_dm(201, decision_dm_message("oregon", "approved", None)),
+        )
+        .await;
+        let _ = finished.send(());
+        let (message_post_count, decoy_count) = server.join().unwrap()?;
+        let result = result?;
+        assert_eq!(
+            result,
+            Err(DecisionDmFailure::Discord {
+                status: 429,
+                code: 0
+            })
+        );
+        assert_eq!(message_post_count, 1);
+        assert_eq!(decoy_count, 0);
+    }
     Ok(())
 }
 
@@ -551,7 +976,7 @@ async fn image_patch_rate_limit_returns_unavailable_without_retry() -> anyhow::R
                     bytes: vec![1, 2, 3],
                     format: StoredImageFormat::Png,
                 }),
-                approve_submission_id: None,
+                pending_submission_id: None,
             },
         ),
     )
@@ -648,7 +1073,7 @@ async fn image_patch_response(
                     bytes: vec![1],
                     format: StoredImageFormat::Png,
                 }),
-                approve_submission_id: Some(1),
+                pending_submission_id: Some(1),
             },
         ),
     )
@@ -712,7 +1137,7 @@ impl ReviewTransport for Fake {
             ReviewEdit {
                 content: "Preparing a Review Post.".into(),
                 image: None,
-                approve_submission_id: None,
+                pending_submission_id: None,
             },
         );
         (!*self.create_fails.lock().unwrap()).then_some(ReviewPost {
@@ -791,7 +1216,7 @@ async fn late_preview_after_approval_remains_recoverable_after_reopen() -> anyho
         .unwrap()
         .post
         .unwrap();
-    let click = ApprovalClick {
+    let click = ReviewClick {
         submission_id: id,
         post,
         reviewer_id: 203,
@@ -824,7 +1249,7 @@ async fn late_preview_after_approval_remains_recoverable_after_reopen() -> anyho
     delivery.recover_team(team).await?;
     let posts = fake.posts.lock().unwrap();
     assert!(posts[&post.message_id].image.is_none());
-    assert_eq!(posts[&post.message_id].approve_submission_id, None);
+    assert_eq!(posts[&post.message_id].pending_submission_id, None);
     drop(posts);
     assert_eq!(
         league.lock().unwrap().review_entry(id)?.unwrap().problem,
@@ -1333,7 +1758,7 @@ fn redaction_clears_all_media_and_only_definite_absence_is_missing() -> anyhow::
     let payload = serde_json::to_value(review_edit_message(ReviewEdit {
         content: "done".into(),
         image: None,
-        approve_submission_id: None,
+        pending_submission_id: None,
     }))?;
     assert_eq!(payload["attachments"], serde_json::json!([]));
     assert_eq!(payload["embeds"], serde_json::json!([]));

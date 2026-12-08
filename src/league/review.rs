@@ -185,6 +185,30 @@ fn pending_review(
 }
 
 impl League {
+    /// Reject the current tracked submission. Caller must authorize the reviewer.
+    pub(crate) fn reject_submission(
+        &mut self,
+        submission_id: i64,
+        post: ReviewPost,
+    ) -> rusqlite::Result<Option<DecisionRecipient>> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some((recipient, _)) = pending_review(&tx, submission_id, post)? else {
+            return Ok(None);
+        };
+        let changed = tx.execute(
+            "UPDATE scheme_submissions SET status = 'rejected', decision_at = unixepoch(),
+             image_format = NULL, image_bytes = NULL WHERE submission_id = ?1 AND status = 'pending'",
+            [submission_id],
+        )?;
+        if changed != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.commit()?;
+        Ok(Some(recipient))
+    }
+
     /// Record a vote for the current tracked post. Caller must authorize the reviewer.
     pub(crate) fn approve_submission(
         &mut self,

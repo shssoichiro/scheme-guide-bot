@@ -88,7 +88,7 @@ In the League Office, a member with the League Admin role can use `/league
 review` to list pending submissions and delivery problems privately. The list
 contains no screenshots. Use `/league review team:Oregon` to recover or clean up
 that Team's posts. Recovery preserves existing review progress and adds the
-Approve button to older pending posts; startup does not update them. If recovery
+Approve and Reject buttons to older pending posts; startup does not update them. If recovery
 reports deferred posts, run it again.
 
 If a post remains listed as `Edit unconfirmed` or `Cleanup needed` after
@@ -107,7 +107,18 @@ League Admins other than the submitter can use **Approve** on the Review Post.
 Each eligible admin can vote once. Votes remain valid if an admin later loses
 the role, but that member cannot take new review actions. At the saved threshold,
 the card becomes active and the post becomes text-only. Discord Administrator
-permission alone does not authorize approval. Rejection is not supported.
+permission alone does not authorize review.
+
+Any League Admin, including the submitter, can use **Reject** and optionally
+provide a reason of up to 300 characters. Confirming discards the pending
+screenshot and leaves the active card unchanged; canceling makes no change.
+After approval or rejection, the bot attempts one private decision DM to the
+submitter, including any rejection reason. Delivery is best-effort. A `50007`
+in the operator's logs means Discord would not deliver the DM. Do not repeat a
+decision to retry notification.
+
+If terminal post cleanup fails, use `/league review team:Oregon` to retry the
+text-only cleanup; recovery does not retry the DM or recreate a closed post.
 
 Any server member with access to the bot channel can use `/scheme view
 team:Oregon` there to receive the active screenshot privately. An unassigned
@@ -154,13 +165,14 @@ enabling the bot in the League server.
    without pinging the listed members.
 5. Start with a fresh test database and assign Oregon. Set `/league approvals
    count:2` and submit fixture A for Oregon. Verify the
-   Office post shows **Approve** and `0/2 approvals`. The submitter and the
+   Office post shows **Approve**, **Reject** and `0/2 approvals`. The submitter and the
    Administrator without the League Admin role cannot vote. Admin A votes;
    progress becomes `1/2` and a duplicate does not change it. Give A Discord
    **Administrator** and remove A's League Admin role: A cannot take new review
    actions. Admin B's
-   vote closes the post at `2/2`, removes preview and controls, and sends no
-   public decision message.
+   vote closes the post at `2/2`, removes preview and controls, and sends one
+   private approval DM but no public decision message. The first vote and its
+   replay send no DM.
 6. As the non-admin non-assignee, use `/scheme view team:Oregon` in the bot
    channel after each vote. Before closure expect assigned/no approved card;
    afterward only the requester sees fixture A. Check an unassigned Team has a
@@ -172,8 +184,29 @@ enabling the bot in the League server.
    Lookup returns A until B reaches its threshold,
    then returns B. Delete B's closed Review Post and restart with the same
    database. Lookup still returns B and recovery does not recreate the post.
-   Unassign and reassign Oregon to the same member: lookup reports unassigned,
-   then assigned/no approved card, while approved history remains.
+   With DMs enabled, unassign and reassign Oregon to the same member: lookup
+   reports unassigned, then assigned/no approved card, while approved history
+   remains. Confirm unassignment sends no DM.
+8. Re-submit and approve fixture A under the new assignment. With A active,
+   submit fixture B. As the assignee and League Admin, open **Reject** and
+   cancel; confirm nothing changes. Open it
+   again, supply a reason, and confirm. Check for one private rejection DM with
+   the reason, a text-only `Oregon — Rejected` post without the reason, and
+   lookup still returning A. Repeat with an empty reason on another submission;
+   the DM has no reason line.
+9. Open **Reject** as a reviewer, then remove their League Admin role while
+   leaving **Administrator**. Confirm the form cannot change the submission.
+   Restore their League Admin role. With DMs enabled, open another form as an
+   eligible reviewer and supersede the submission; the old form cannot reject
+   its replacement, and supersession sends no DM. On the replacement, have one
+   eligible admin vote to reach `1/2`, then race a second admin's final approval
+   against a rejection: only one decision and one DM result, with no new public
+   message.
+10. Disable bot DMs for the assignee or block the bot on the test account, then
+    commit a decision. Confirm the sanitized delivery failure is logged while
+    lookup and the post reflect the decision. Use the automated failure case to
+    exercise a failed post edit, then verify Team recovery cleans up or confirms
+    a missing closed post without recreating it or retrying the DM.
 
 Back up the database before upgrading: older binaries refuse schema v3. Staff
 can recover earlier pending uploads on demand; startup does not repost history.
