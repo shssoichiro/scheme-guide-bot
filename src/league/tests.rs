@@ -125,10 +125,7 @@ fn submission_replacement_and_handoff_are_atomic() -> anyhow::Result<()> {
     let assignment = league
         .current_assignment_for(team, 201)?
         .expect("assignment");
-    let image = SubmissionImage {
-        format: ImageFormat::Png,
-        bytes: vec![1, 2],
-    };
+    let image = SubmissionImage { bytes: vec![1, 2] };
     assert_eq!(
         league.accept_submission(team, assignment, 201, u64::MAX, &image)?,
         UploadOutcome::Accepted
@@ -218,43 +215,62 @@ fn replacement_survives_reopen_without_touching_approved_history() -> anyhow::Re
     let id = league
         .current_assignment_for(team, 201)?
         .expect("assignment");
+    let other_team = find_team("texas").expect("Texas");
+    league.assign(other_team, 202)?;
+    let other_id = league
+        .current_assignment_for(other_team, 202)?
+        .expect("other assignment");
     let db = Connection::open(&path)?;
-    db.execute("INSERT INTO scheme_submissions (assignment_id, upload_interaction_id, approval_threshold, status, decision_at, image_format, image_bytes) VALUES (?1, '300', 1, 'approved', unixepoch(), 'png', x'01')", [id])?;
-    let approved_before = submission_rows(&path)?.remove(0);
-    let png = SubmissionImage {
-        format: ImageFormat::Png,
-        bytes: vec![1],
+    let jpeg = include_bytes!("../../tests/fixtures/static.jpg").as_slice();
+    db.execute(
+        "INSERT INTO scheme_submissions (assignment_id, upload_interaction_id, approval_threshold, status, decision_at, image_format, image_bytes)
+         VALUES (?1, '300', 1, 'approved', unixepoch(), 'jpeg', ?3),
+                (?2, '299', 1, 'pending', NULL, 'jpeg', ?3)",
+        params![id, other_id, jpeg],
+    )?;
+    let legacy_rows = submission_rows(&path)?;
+    drop(league);
+    let mut league = League::open(&path, 100)?;
+    assert_eq!(submission_rows(&path)?, legacy_rows);
+
+    let png = |gray| -> anyhow::Result<SubmissionImage> {
+        let pixels = image::GrayImage::from_pixel(2, 2, image::Luma([gray]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut bytes, image::ImageFormat::Png)?;
+        Ok(SubmissionImage {
+            bytes: bytes.into_inner(),
+        })
     };
-    let jpeg = SubmissionImage {
-        format: ImageFormat::Jpeg,
-        bytes: vec![2, 3],
-    };
+    let replacement = png(180)?;
     assert_eq!(
-        league.accept_submission(team, id, 201, 301, &png)?,
+        league.accept_submission(team, id, 201, 301, &png(42)?)?,
         UploadOutcome::Accepted
     );
     db.execute("UPDATE league_settings SET approval_threshold = 2", [])?;
     assert_eq!(
-        league.accept_submission(team, id, 201, 302, &jpeg)?,
+        league.accept_submission(team, id, 201, 302, &replacement)?,
         UploadOutcome::Accepted
     );
     drop(league);
     let _league = League::open(&path, 100)?;
     let rows = submission_rows(&path)?;
-    assert_eq!(rows[0], approved_before);
-    assert_eq!(rows[1].approval_threshold, 1);
-    assert!(rows[1].submitted_at >= assignment_rows(&path)?[0].started_at);
-    assert_eq!(rows[1].status, "superseded");
+    assert_eq!(&rows[..2], legacy_rows.as_slice());
+    assert_eq!(rows[2].approval_threshold, 1);
+    assert!(rows[2].submitted_at >= assignment_rows(&path)?[0].started_at);
+    assert_eq!(rows[2].status, "superseded");
     assert!(
-        rows[1].decision_at.is_some()
-            && rows[1].image_format.is_none()
-            && rows[1].image_bytes.is_none()
+        rows[2].decision_at.is_some()
+            && rows[2].image_format.is_none()
+            && rows[2].image_bytes.is_none()
     );
-    assert_eq!(rows[2].approval_threshold, 2);
-    assert_eq!(rows[2].status, "pending");
-    assert_eq!(rows[2].upload_id, "302");
-    assert_eq!(rows[2].image_format.as_deref(), Some("jpeg"));
-    assert_eq!(rows[2].image_bytes.as_deref(), Some(jpeg.bytes.as_slice()));
+    assert_eq!(rows[3].approval_threshold, 2);
+    assert_eq!(rows[3].status, "pending");
+    assert_eq!(rows[3].upload_id, "302");
+    assert_eq!(rows[3].image_format.as_deref(), Some("png"));
+    assert_eq!(
+        rows[3].image_bytes.as_deref(),
+        Some(replacement.bytes.as_slice())
+    );
     let err = db.execute("INSERT INTO scheme_submissions (assignment_id, upload_interaction_id, approval_threshold, status, image_format, image_bytes) VALUES (?1, '303', 1, 'pending', 'png', x'01')", [id]).expect_err("duplicate pending");
     assert_eq!(
         err.sqlite_error_code(),
@@ -273,10 +289,7 @@ fn replay_is_a_noop_before_and_after_handoff() -> anyhow::Result<()> {
     let id = league
         .current_assignment_for(team, 201)?
         .expect("assignment");
-    let image = SubmissionImage {
-        format: ImageFormat::Png,
-        bytes: vec![1],
-    };
+    let image = SubmissionImage { bytes: vec![1] };
     league.accept_submission(team, id, 201, u64::MAX, &image)?;
     let before = submission_rows(&path)?;
     assert_eq!(
@@ -318,16 +331,7 @@ fn failed_pending_cleanup_rolls_back_unassign() -> anyhow::Result<()> {
     let id = league
         .current_assignment_for(team, 201)?
         .expect("assignment");
-    league.accept_submission(
-        team,
-        id,
-        201,
-        301,
-        &SubmissionImage {
-            format: ImageFormat::Png,
-            bytes: vec![1],
-        },
-    )?;
+    league.accept_submission(team, id, 201, 301, &SubmissionImage { bytes: vec![1] })?;
     let before = submission_rows(&path)?;
     let db = Connection::open(&path)?;
     db.execute_batch("CREATE TRIGGER abort_cleanup BEFORE UPDATE ON scheme_submissions BEGIN SELECT RAISE(ABORT, 'failed'); END;")?;
@@ -348,10 +352,7 @@ fn handoff_and_acceptance_serialize_on_separate_connections() -> anyhow::Result<
     let id = first
         .current_assignment_for(team, 201)?
         .expect("assignment");
-    let image = SubmissionImage {
-        format: ImageFormat::Png,
-        bytes: vec![1],
-    };
+    let image = SubmissionImage { bytes: vec![1] };
     first.accept_submission(team, id, 201, 301, &image)?;
     let barrier = Barrier::new(2);
     let result = thread::scope(|scope| {

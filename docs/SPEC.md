@@ -61,12 +61,16 @@ not the size of the catalog.
 
 ### Submission and review
 
-Accept one static PNG or JPEG screenshot, up to 10 MiB, using Discord's
+Accept one supported raster screenshot, up to 10 MiB, using Discord's
 [attachment option](https://docs.discord.com/developers/interactions/application-commands#application-command-object-application-command-option-type).
-Reject invalid or unreadable images without changing the queue. Check the
-same assignment is still current when accepting the upload, not just before
-downloading it. Scheme content is reviewed by admins, not interpreted by the
-bot.
+Support PNG, JPEG, GIF, WebP, TIFF, BMP, DDS, OpenEXR, Farbfeld, Radiance HDR,
+PNM, QOI, and TGA. Exclude lossy WebP with extended headers and TIFF with
+premultiplied alpha. For animated or multi-image inputs, save the decoder's
+default still, usually the first frame or page. Reject unreadable images,
+images over the decode limits, and optimized PNGs over 10 MiB without changing
+the queue or resizing the image. Check the same assignment is still current
+when accepting the upload, not just before downloading it. Scheme content is
+reviewed by admins, not interpreted by the bot.
 
 Acceptance stores the screenshot and puts the Scheme Submission in the Approval
 Queue. If the Team already has a pending submission, the new one supersedes it
@@ -146,7 +150,7 @@ interface is needed.
 | League settings | Configured guild bound to the database, current approval threshold. Refuse to open the existing League's database under a different guild ID. |
 | Team Assignment | Assignment ID, Team key, member Discord ID, start and optional end times. Enforce at most one current assignment per Team in SQLite. |
 | Scheme Submission | Submission ID, assignment ID, unique upload interaction ID, submission time, threshold at acceptance, status, and decision time where applicable. Enforce at most one pending submission per assignment; an ended assignment cannot retain a pending submission. |
-| Screenshot | Image bytes and format. Present for pending and approved submissions only. Discard bytes for other terminal statuses but keep their submission records. |
+| Screenshot | Optimized PNG bytes for new submissions. Existing PNG and JPEG records keep their stored bytes and format. Present for pending and approved submissions only. Discard bytes for other terminal statuses but keep their submission records. |
 | Approval | Submission ID, admin Discord ID, vote time. The submission and admin pair is unique. |
 | Review delivery | Associated office channel and message ID when known, and whether posting or cleanup needs recovery. This is not review state. |
 
@@ -158,8 +162,10 @@ approval remains approved even after a newer one becomes active.
 
 Use Discord-provided attachment metadata and signed Discord CDN URLs for
 ingress, not user-supplied URLs. Bound downloads even if the claimed size is
-wrong, verify real image content, and bound decoder memory. On output respect
-Discord's upload limits. [Signed attachment URLs expire](https://docs.discord.com/developers/reference#signed-attachment-cdn-urls);
+wrong. Limit decoding to 8192 pixels per axis, 16,777,216 pixels total, and a
+64 MiB decoded buffer. Apply orientation to the pixels, discard source metadata,
+and optimize the PNG before storing it so reads can use the saved bytes directly.
+[Signed attachment URLs expire](https://docs.discord.com/developers/reference#signed-attachment-cdn-urls);
 never store them as a substitute for the image. Defer interactions before slow
 work so the initial Discord response deadline is met.
 

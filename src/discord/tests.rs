@@ -1,7 +1,7 @@
 use super::submission::*;
 use super::*;
 use crate::league::test_support::{assignment_rows, submission_rows};
-use crate::league::{ImageFormat, PendingSubmission, SubmissionImage, UploadOutcome};
+use crate::league::{PendingSubmission, SubmissionImage, UploadOutcome};
 use serde_json::json;
 use serenity::all::{
     ChannelId, ChannelType, GuildChannel, GuildId, Member, PartialGuild, PermissionOverwrite,
@@ -317,10 +317,7 @@ async fn review_lists_current_pending_after_reopen_and_denies_non_staff() -> any
     let mut store = League::open(&path, 100)?;
     let oregon = find_team("oregon").expect("Oregon");
     let texas = find_team("texas").expect("Texas");
-    let image = SubmissionImage {
-        format: ImageFormat::Png,
-        bytes: vec![1],
-    };
+    let image = SubmissionImage { bytes: vec![1] };
     let settings = rusqlite::Connection::open(&path)?;
     for (team, member, uploads) in [(oregon, 201, &[301, 302][..]), (texas, 202, &[303][..])] {
         store.assign(team, member)?;
@@ -460,10 +457,7 @@ async fn review_sorts_pending_and_reports_invalid_member_ids() -> anyhow::Result
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("league.sqlite3");
     let mut store = League::open(&path, 100)?;
-    let image = SubmissionImage {
-        format: ImageFormat::Png,
-        bytes: vec![1],
-    };
+    let image = SubmissionImage { bytes: vec![1] };
     for (key, member, upload) in [("texas", 202, 301), ("oregon", 201, 302)] {
         let team = find_team(key).expect("team");
         store.assign(team, member)?;
@@ -689,8 +683,11 @@ async fn submit_preflight_rejects_invalid_context_team_or_assignee_before_loadin
 
 #[tokio::test]
 async fn submit_commits_only_after_media_and_assignment_checks() -> anyhow::Result<()> {
-    use super::attachment::MediaError;
-    use crate::league::{ImageFormat, SubmissionImage};
+    use super::attachment::{MediaError, normalize_image};
+    use crate::league::test_support::submission_rows;
+    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("league.sqlite3");
     let mut store = League::open(&path, 100)?;
@@ -705,27 +702,52 @@ async fn submit_commits_only_after_media_and_assignment_checks() -> anyhow::Resu
     let data = submit_data();
     let action = submit_action(&data).expect("valid action");
     let slots = tokio::sync::Semaphore::new(2);
-    let success = |_| async {
-        Ok(SubmissionImage {
-            format: ImageFormat::Png,
-            bytes: vec![1],
-        })
-    };
+    let bmp_pixels = RgbaImage::from_fn(2, 2, |x, y| Rgba([32 * x as u8, 70 * y as u8, 4, 255]));
+    let mut bmp = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(bmp_pixels.clone()).write_to(&mut bmp, ImageFormat::Bmp)?;
+    let bmp = bmp.into_inner();
     assert_eq!(
-        execute_submit(&ids, ctx, action, 301, Arc::clone(&store), &slots, success).await?,
+        execute_submit(
+            &ids,
+            ctx,
+            action,
+            301,
+            Arc::clone(&store),
+            &slots,
+            |_| async { normalize_image(&bmp, None) }
+        )
+        .await?,
         SubmitReply::Accepted
     );
-    let before = crate::league::test_support::submission_rows(&path)?;
-    for (error, expected) in [
-        (MediaError::Invalid, SubmitReply::InvalidAttachment),
-        (MediaError::Unavailable, SubmitReply::DownloadFailed),
+    drop(store);
+    let store = Arc::new(Mutex::new(League::open(&path, 100)?));
+    let before = submission_rows(&path)?;
+    assert_eq!(before.len(), 1);
+    let pending = &before[0];
+    assert_eq!(pending.status, "pending");
+    assert_eq!(pending.image_format.as_deref(), Some("png"));
+    let stored_bytes = pending.image_bytes.as_deref().expect("stored image");
+    assert_eq!(image::guess_format(stored_bytes)?, ImageFormat::Png);
+    assert_eq!(
+        image::load_from_memory(stored_bytes)?.into_rgba8(),
+        bmp_pixels
+    );
+    for (upload_id, error, expected) in [
+        (302, MediaError::Invalid, SubmitReply::InvalidAttachment),
+        (303, MediaError::Unavailable, SubmitReply::DownloadFailed),
+        (304, MediaError::OutputTooLarge, SubmitReply::OutputTooLarge),
+        (
+            305,
+            MediaError::ProcessingFailed,
+            SubmitReply::ProcessingFailed,
+        ),
     ] {
         assert_eq!(
             execute_submit(
                 &ids,
                 ctx,
                 action,
-                302,
+                upload_id,
                 Arc::clone(&store),
                 &slots,
                 |_| async { Err(error) }
@@ -733,8 +755,9 @@ async fn submit_commits_only_after_media_and_assignment_checks() -> anyhow::Resu
             .await?,
             expected
         );
+        assert!(!store.lock().expect("lock").has_upload(upload_id)?);
+        assert_eq!(submission_rows(&path)?, before);
     }
-    assert_eq!(crate::league::test_support::submission_rows(&path)?, before);
     assert_eq!(
         execute_submit(
             &ids,
@@ -754,22 +777,19 @@ async fn submit_commits_only_after_media_and_assignment_checks() -> anyhow::Resu
             &ids,
             ctx,
             action,
-            303,
+            306,
             Arc::clone(&store),
             &slots,
             |_| async {
                 let team = find_team("oregon").expect("Oregon");
                 other.unassign(team).expect("unassign");
                 other.assign(team, 201).expect("reassign");
-                Ok(SubmissionImage {
-                    format: ImageFormat::Png,
-                    bytes: vec![1],
-                })
+                normalize_image(&bmp, None)
             }
         )
         .await?,
         SubmitReply::AssignmentChanged
     );
-    assert!(!store.lock().expect("lock").has_upload(303)?);
+    assert!(!store.lock().expect("lock").has_upload(306)?);
     Ok(())
 }

@@ -40,6 +40,8 @@ pub(super) enum SubmitReply {
     NotAssignee,
     InvalidAttachment,
     DownloadFailed,
+    OutputTooLarge,
+    ProcessingFailed,
     Busy,
 }
 
@@ -55,9 +57,13 @@ impl SubmitReply {
             Self::UnknownTeam => "Unknown Team. Choose a Team from autocomplete.",
             Self::NotAssignee => "Only the current Team assignee can upload a Scheme Card.",
             Self::InvalidAttachment => {
-                "Choose a valid static PNG or JPEG image up to 10 MiB and try again."
+                "Choose a supported, readable image up to 10 MiB and try again."
             }
             Self::DownloadFailed => "Couldn't download the image. Please try uploading again.",
+            Self::OutputTooLarge => {
+                "The optimized PNG is over 10 MiB. Upload a smaller screenshot."
+            }
+            Self::ProcessingFailed => "Couldn't process the image. Try uploading it again.",
             Self::Busy => "The bot is processing other uploads. Please try again shortly.",
         }
     }
@@ -185,6 +191,8 @@ where
         Ok(image) => image,
         Err(MediaError::Invalid) => return Ok(SubmitReply::InvalidAttachment),
         Err(MediaError::Unavailable) => return Ok(SubmitReply::DownloadFailed),
+        Err(MediaError::OutputTooLarge) => return Ok(SubmitReply::OutputTooLarge),
+        Err(MediaError::ProcessingFailed) => return Ok(SubmitReply::ProcessingFailed),
     };
     let outcome = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let mut league = league

@@ -22,14 +22,8 @@ pub(crate) struct PendingSubmission {
     pub approval_threshold: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImageFormat {
-    Png,
-    Jpeg,
-}
-
+/// Optimized PNG pixels encoded for storage as a new Scheme Card.
 pub(crate) struct SubmissionImage {
-    pub format: ImageFormat,
     pub bytes: Vec<u8>,
 }
 
@@ -229,11 +223,7 @@ impl League {
             |row| row.get(0),
         )?;
         tx.execute("UPDATE scheme_submissions SET status = 'superseded', decision_at = unixepoch(), image_format = NULL, image_bytes = NULL WHERE assignment_id = ?1 AND status = 'pending'", [assignment_id])?;
-        let format = match image.format {
-            ImageFormat::Png => "png",
-            ImageFormat::Jpeg => "jpeg",
-        };
-        tx.execute("INSERT INTO scheme_submissions (assignment_id, upload_interaction_id, approval_threshold, status, image_format, image_bytes) VALUES (?1, ?2, ?3, 'pending', ?4, ?5)", params![assignment_id, upload_id, threshold, format, image.bytes])?;
+        tx.execute("INSERT INTO scheme_submissions (assignment_id, upload_interaction_id, approval_threshold, status, image_format, image_bytes) VALUES (?1, ?2, ?3, 'pending', 'png', ?4)", params![assignment_id, upload_id, threshold, image.bytes])?;
         tx.commit()?;
         Ok(UploadOutcome::Accepted)
     }

@@ -1,4 +1,12 @@
 use super::*;
+use image::{
+    ColorType, DynamicImage, Frame, ImageDecoder, ImageEncoder, ImageFormat, Rgb, Rgba, RgbaImage,
+    codecs::{
+        gif::GifEncoder,
+        hdr::HdrEncoder,
+        png::{CompressionType, FilterType, PngDecoder, PngEncoder},
+    },
+};
 use serde_json::json;
 use serenity::all::Attachment;
 
@@ -35,223 +43,191 @@ fn resolved_attachment_requires_discord_cdn_with_bounded_size() {
     }
 }
 
-fn png(width: u32, height: u32, animated: bool) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut bytes, width, height);
-        encoder.set_color(png::ColorType::Grayscale);
-        encoder.set_depth(png::BitDepth::Eight);
-        if animated {
-            encoder.set_animated(2, 0).expect("animation");
-        }
-        let mut writer = encoder.write_header().expect("header");
-        writer
-            .write_image_data(&vec![0; width as usize * height as usize])
-            .expect("pixels");
-        writer.finish().expect("finish");
-    }
-    bytes
+fn encode(pixels: &DynamicImage, format: ImageFormat) -> Vec<u8> {
+    let mut bytes = Cursor::new(Vec::new());
+    pixels.write_to(&mut bytes, format).expect("fixture image");
+    bytes.into_inner()
+}
+
+fn decode_png(bytes: &[u8]) -> DynamicImage {
+    image::load_from_memory_with_format(bytes, ImageFormat::Png).expect("stored PNG")
 }
 
 #[test]
-fn only_complete_static_images_within_decoder_budget_are_accepted() {
-    use crate::league::ImageFormat;
-    let valid = png(8, 8, false);
-    let animated = png(8, 8, true);
-    let wide = png(8193, 1, false);
+fn detected_format_takes_priority_over_filename_hint() {
     let jpeg = include_bytes!("../../../tests/fixtures/static.jpg");
-    assert_eq!(validate_image(&valid), Ok(ImageFormat::Png));
-    assert_eq!(validate_image(jpeg), Ok(ImageFormat::Jpeg));
-    let mut bad_crc = valid.clone();
-    let index = bad_crc.windows(4).position(|w| w == b"IDAT").expect("IDAT") + 4;
-    bad_crc[index] ^= 1;
-    for bad in [
-        &animated[..],
-        &valid[..valid.len() - 12],
-        &bad_crc,
-        &jpeg[..jpeg.len() - 2],
-        &wide,
-        b"GIF89a",
-        b"not an image",
-    ] {
-        assert!(validate_image(bad).is_err());
-    }
-    assert!(!dimensions_within_limit(8192, 8192));
-}
-
-fn jpeg_scan(selectors: &[u8]) -> Vec<u8> {
-    let mut scan = vec![
-        0xff,
-        0xda,
-        0,
-        6 + 2 * selectors.len() as u8,
-        selectors.len() as u8,
-    ];
-    for &selector in selectors {
-        scan.extend_from_slice(&[selector, 0]);
-    }
-    scan.extend_from_slice(&[0, 63, 0, 0x11]);
-    scan
-}
-
-fn jpeg_frame(marker: u8) -> Vec<u8> {
-    vec![
-        0xff, 0xd8, 0xff, marker, 0, 17, 8, 0, 8, 0, 8, 3, 1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0,
-    ]
+    let source = image::load_from_memory_with_format(jpeg, ImageFormat::Jpeg)
+        .expect("read JPEG")
+        .into_rgba8();
+    let card = normalize_image(jpeg, Some(ImageFormat::Png)).expect("normalize mislabeled JPEG");
+    assert_eq!(decode_png(&card.bytes).into_rgba8(), source);
 }
 
 #[test]
-fn jpeg_rejects_more_than_64_scans_independent_of_sequential_coverage() {
-    let mut image = jpeg_frame(0xc2);
-    for _ in 0..64 {
-        image.extend_from_slice(&jpeg_scan(&[1]));
-    }
-    let mut at_limit = image.clone();
-    at_limit.extend_from_slice(b"\xff\xd9");
-    assert!(valid_jpeg_container(&at_limit));
-    image.extend_from_slice(&jpeg_scan(&[1]));
-    image.extend_from_slice(b"\xff\xd9");
-    assert!(!valid_jpeg_container(&image));
+fn extended_lossy_webp_is_deferred() {
+    // A valid 2×2 translucent red WebP with an extended header and lossy pixels.
+    let bytes = b"RIFF\x5c\0\0\0WEBPVP8X\x0a\0\0\0\x10\0\0\0\x01\0\0\x01\0\0\
+        ALPH\x05\0\0\0\0\x80\x80\x80\x80\0VP8 \x30\0\0\0\
+        \xd0\x01\0\x9d\x01\x2a\x02\0\x02\0\x02\0\x34\x25\xa0\x02\x74\xba\x01\xf8\
+        \0\x03\xb0\0\xfe\xf0\xc4\x0b\xff\x20\xb9\x61\x75\xc8\xd7\xff\x20\x3f\xe4\
+        \x07\xfc\x80\xff\xf8\xf2\0\0\0";
+    assert!(matches!(
+        normalize_image(bytes, None),
+        Err(MediaError::Invalid)
+    ));
 }
 
 #[test]
-fn sequential_jpeg_scans_cover_each_frame_component_once() {
-    let multi_scan = include_bytes!("../../../tests/fixtures/sequential-subsets.jpg");
-    assert_eq!(validate_image(multi_scan), Ok(ImageFormat::Jpeg));
-    for marker in [0xc0, 0xc1] {
-        let mut image = jpeg_frame(marker);
-        image.extend_from_slice(&jpeg_scan(&[1, 2]));
-        image.extend_from_slice(&jpeg_scan(&[3]));
-        image.extend_from_slice(b"\xff\xd9");
-        assert!(valid_jpeg_container(&image));
-        let mut repeat = jpeg_frame(marker);
-        repeat.extend_from_slice(&jpeg_scan(&[1, 2]));
-        repeat.extend_from_slice(&jpeg_scan(&[2, 3]));
-        repeat.extend_from_slice(b"\xff\xd9");
-        assert!(!valid_jpeg_container(&repeat));
-        let mut incomplete = jpeg_frame(marker);
-        incomplete.extend_from_slice(&jpeg_scan(&[1, 2]));
-        incomplete.extend_from_slice(b"\xff\xd9");
-        assert!(!valid_jpeg_container(&incomplete));
-        let mut unknown = jpeg_frame(marker);
-        unknown.extend_from_slice(&jpeg_scan(&[1, 2, 4]));
-        unknown.extend_from_slice(b"\xff\xd9");
-        assert!(!valid_jpeg_container(&unknown));
-    }
+fn tiff_with_associated_alpha_is_refused() {
+    use tiff::{
+        encoder::{TiffEncoder, colortype::RGB8},
+        tags::ExtraSamples,
+    };
+
+    let mut bytes = Cursor::new(Vec::new());
+    let mut encoder = TiffEncoder::new(&mut bytes).expect("TIFF encoder");
+    let mut image = encoder.new_image::<RGB8>(1, 1).expect("RGBA fixture");
+    image
+        .extra_samples(&[ExtraSamples::AssociatedAlpha])
+        .expect("alpha tag");
+    image
+        .write_data(&[32, 64, 96, 128])
+        .expect("premultiplied pixels");
+    assert!(matches!(
+        normalize_image(bytes.get_ref(), None),
+        Err(MediaError::Invalid)
+    ));
 }
 
 #[test]
-fn jpeg_rejects_data_after_first_image() {
-    let jpeg = include_bytes!("../../../tests/fixtures/static.jpg");
-    let mut image = jpeg.to_vec();
-    image.extend_from_slice(b"extra\xff\xd9");
-    assert_eq!(validate_image(&image), Err(MediaError::Invalid));
-}
+fn gif_keeps_the_default_still() {
+    let red = RgbaImage::from_pixel(8, 8, Rgba([255, 0, 0, 255]));
+    let blue = RgbaImage::from_pixel(8, 8, Rgba([0, 0, 255, 255]));
+    let mut gif = Vec::new();
+    GifEncoder::new(&mut gif)
+        .encode_frames([Frame::new(red.clone()), Frame::new(blue)])
+        .expect("two-frame GIF");
 
-#[test]
-fn jpeg_rejects_repeated_baseline_scan_after_all_components() {
-    let jpeg = include_bytes!("../../../tests/fixtures/static.jpg");
-    assert_eq!(validate_image(jpeg), Ok(ImageFormat::Jpeg));
-    let start = jpeg.windows(2).position(|w| w == b"\xff\xda").expect("SOS");
-    let mut repeated = jpeg[..jpeg.len() - 2].to_vec();
-    repeated.extend_from_slice(&jpeg[start..]);
-    assert_eq!(validate_image(&repeated), Err(MediaError::Invalid));
-}
-
-#[test]
-fn png_rejects_trailing_data_after_iend() {
-    let mut image = png(8, 8, false);
-    assert_eq!(validate_image(&image), Ok(ImageFormat::Png));
-    image.extend_from_slice(b"trailing data");
-    assert_eq!(validate_image(&image), Err(MediaError::Invalid));
-}
-
-#[test]
-fn jpeg_accepts_progressive_and_markers_inside_metadata() {
-    let progressive = include_bytes!("../../../tests/fixtures/progressive.jpg");
-    assert_eq!(validate_image(progressive), Ok(ImageFormat::Jpeg));
-    let jpeg = include_bytes!("../../../tests/fixtures/static.jpg");
-    let mut metadata = jpeg[..2].to_vec();
-    metadata.extend_from_slice(b"\xff\xfe\x00\x06\xff\xd9\xff\xda");
-    metadata.extend_from_slice(&jpeg[2..]);
-    assert_eq!(validate_image(&metadata), Ok(ImageFormat::Jpeg));
-}
-
-#[test]
-fn jpeg_marker_walk_skips_metadata_stuffed_bytes_restart_and_fill() {
-    let mut bytes = jpeg_frame(0xc2);
-    bytes.extend_from_slice(b"\xff\xfe\x00\x06\xff\xd9\xff\xda");
-    bytes.extend_from_slice(&jpeg_scan(&[1]));
-    bytes.extend_from_slice(b"\xff\x00\x22\xff\xd0\x33\xff\xff\xd9");
-    assert!(valid_jpeg_container(&bytes));
-    assert!(!valid_jpeg_container(&bytes[..bytes.len() - 1]));
-}
-
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb88320 & (0u32.wrapping_sub(crc & 1)));
-        }
-    }
-    !crc
-}
-
-#[test]
-fn png_rejects_missing_zlib_checksum_even_with_valid_chunk_crc() {
-    for side in [8, 128] {
-        let mut image = png(side, side, false);
-        let kind = image.windows(4).position(|w| w == b"IDAT").expect("IDAT");
-        let length = u32::from_be_bytes(image[kind - 4..kind].try_into().expect("length")) as usize;
-        let end = kind + 4 + length;
-        let mut bad_adler = image.clone();
-        bad_adler[end - 1] ^= 1;
-        let checksum = crc32(&bad_adler[kind..end]);
-        bad_adler[end..end + 4].copy_from_slice(&checksum.to_be_bytes());
-        assert!(!valid_png_zlib(&bad_adler));
-        image.drain(end - 4..end);
-        image[kind - 4..kind].copy_from_slice(&((length - 4) as u32).to_be_bytes());
-        let end = end - 4;
-        let checksum = crc32(&image[kind..end]);
-        image[end..end + 4].copy_from_slice(&checksum.to_be_bytes());
-        assert!(!valid_png_zlib(&image));
-        assert_eq!(validate_image(&image), Err(MediaError::Invalid));
-    }
-}
-
-#[test]
-fn png_accepts_zlib_stream_split_across_idat_chunks() {
-    let image = png(8, 8, false);
-    let kind = image.windows(4).position(|w| w == b"IDAT").expect("IDAT");
-    let length = u32::from_be_bytes(image[kind - 4..kind].try_into().expect("length")) as usize;
-    let end = kind + 4 + length;
-    let mut split = image[..kind - 4].to_vec();
-    for byte in &image[kind + 4..end] {
-        split.extend_from_slice(&1u32.to_be_bytes());
-        split.extend_from_slice(b"IDAT");
-        split.push(*byte);
-        split.extend_from_slice(&crc32(&[b'I', b'D', b'A', b'T', *byte]).to_be_bytes());
-    }
-    split.extend_from_slice(&image[end + 4..]);
-    assert_eq!(validate_image(&split), Ok(ImageFormat::Png));
-    assert_eq!(
-        validate_image(&png(1024, 1024, false)),
-        Ok(ImageFormat::Png)
+    let card = normalize_image(&gif, None).expect("normalize GIF");
+    assert_eq!(decode_png(&card.bytes).into_rgba8(), red);
+    assert!(
+        !PngDecoder::new(Cursor::new(&card.bytes))
+            .expect("PNG header")
+            .is_apng()
+            .expect("read animation flag")
     );
 }
 
 #[test]
-fn png_accepts_single_idat_with_buffered_scanlines() {
-    let image = png(128, 128, false);
-    assert_eq!(image.windows(4).filter(|w| *w == b"IDAT").count(), 1);
-    let mut reader = png::Decoder::new(Cursor::new(&image))
-        .read_info()
-        .expect("header");
-    let mut pixels = vec![0; reader.output_buffer_size().expect("size")];
-    reader.next_frame(&mut pixels).expect("valid image");
-    reader.finish().expect("valid IEND");
-    assert_eq!(validate_image(&image), Ok(ImageFormat::Png));
+fn png_strips_metadata_and_preserves_orientation_and_pixels() {
+    let source = RgbaImage::from_fn(4, 2, |x, y| Rgba([33 * x as u8, 64 * y as u8, 17, 82]));
+    let mut bytes = Vec::new();
+    let mut encoder = PngEncoder::new(&mut bytes);
+    // Little-endian TIFF EXIF block containing one SHORT Orientation tag, set to 6.
+    encoder
+        .set_exif_metadata(
+            b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0".to_vec(),
+        )
+        .expect("EXIF");
+    encoder
+        .write_image(source.as_raw(), 4, 2, ColorType::Rgba8.into())
+        .expect("oriented PNG fixture");
+
+    let card = normalize_image(&bytes, None).expect("normalize oriented PNG");
+    assert_eq!(
+        decode_png(&card.bytes).into_rgba8(),
+        image::imageops::rotate90(&source)
+    );
+    let mut output_decoder = PngDecoder::new(Cursor::new(&card.bytes)).expect("PNG header");
+    assert!(output_decoder.exif_metadata().expect("read EXIF").is_none());
+}
+
+#[test]
+fn png_retains_sixteen_bit_samples() {
+    let source = image::ImageBuffer::from_pixel(2, 2, Rgba([0x1234, 0x5678, 0x9abc, 0xdef0]));
+    let bytes = encode(&DynamicImage::ImageRgba16(source.clone()), ImageFormat::Png);
+    let card = normalize_image(&bytes, None).expect("normalize 16-bit PNG");
+    assert_eq!(decode_png(&card.bytes).into_rgba16(), source);
+}
+
+#[test]
+fn hdr_is_quantized_to_sixteen_bit_png() {
+    let mut bytes = Vec::new();
+    HdrEncoder::new(&mut bytes)
+        .encode(&[Rgb([0.5, 0.25, 2.0])], 1, 1)
+        .expect("HDR fixture");
+    let decoded_hdr =
+        image::load_from_memory_with_format(&bytes, ImageFormat::Hdr).expect("read HDR");
+    let card = normalize_image(&bytes, None).expect("normalize HDR");
+    let decoded = decode_png(&card.bytes);
+    assert_eq!(
+        decoded.color().bytes_per_pixel() / decoded.color().channel_count(),
+        2
+    );
+    assert_eq!(decoded.into_rgb16(), decoded_hdr.into_rgb16());
+}
+
+#[test]
+fn flat_uncompressed_png_shrinks() {
+    let mut bytes = Vec::new();
+    PngEncoder::new_with_quality(
+        &mut bytes,
+        CompressionType::Uncompressed,
+        FilterType::NoFilter,
+    )
+    .write_image(&[17; 64 * 64], 64, 64, ColorType::L8.into())
+    .expect("uncompressed PNG fixture");
+    let card = normalize_image(&bytes, None).expect("normalize flat PNG");
+    assert!(card.bytes.len() < bytes.len());
+}
+
+#[test]
+fn unreadable_and_oversized_images_are_refused() {
+    let wide = encode(&DynamicImage::new_luma8(8193, 1), ImageFormat::Png);
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+    for bytes in [b"not an image".as_slice(), b"\x89PNG\r\n\x1a\n", &wide, svg] {
+        assert!(matches!(
+            normalize_image(bytes, Some(ImageFormat::Png)),
+            Err(MediaError::Invalid)
+        ));
+    }
+    assert!(matches!(
+        normalize_image(svg, None),
+        Err(MediaError::Invalid)
+    ));
+    assert!(!within_decode_budget(8192, 8192, 64 * 1024 * 1024));
+    assert!(within_decode_budget(4096, 4096, 64 * 1024 * 1024));
+    assert!(!within_decode_budget(4096, 4096, 64 * 1024 * 1024 + 1));
+}
+
+#[test]
+fn png_storage_limit_is_inclusive() {
+    assert_eq!(
+        png_for_storage(vec![0; 10_485_760])
+            .expect("at the cap")
+            .bytes
+            .len(),
+        10_485_760
+    );
+    assert!(matches!(
+        png_for_storage(vec![0; 10_485_761]),
+        Err(MediaError::OutputTooLarge)
+    ));
+    assert!(matches!(
+        png_for_storage(Vec::new()),
+        Err(MediaError::ProcessingFailed)
+    ));
+}
+
+#[test]
+fn renderable_png_drops_trailing_source_data() {
+    let source = DynamicImage::ImageRgba8(RgbaImage::from_pixel(2, 2, Rgba([10, 20, 30, 255])));
+    let mut bytes = encode(&source, ImageFormat::Png);
+    let tail = b"discard-this-upload-tail";
+    bytes.extend_from_slice(tail);
+    let card = normalize_image(&bytes, None).expect("normalize renderable PNG");
+    assert_eq!(decode_png(&card.bytes).into_rgba8(), source.into_rgba8());
+    assert!(!card.bytes.windows(tail.len()).any(|window| window == tail));
 }
 
 async fn response(headers: &str, body: Vec<u8>) -> reqwest::Response {

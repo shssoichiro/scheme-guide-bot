@@ -10,8 +10,8 @@ comparison is recorded with the game version and verification source.
 
 ## Set up the bot
 
-You need Rust 1.100 or later, a C compiler for bundled SQLite, a Discord bot
-application, and a persistent directory for the database.
+You need Rust 1.100 or later, a C compiler for bundled SQLite and libdeflate,
+a Discord bot application, and a persistent directory for the database.
 
 1. Install the app in the League's Discord server with the `bot` and
    `applications.commands` scopes. Leave the Interactions Endpoint URL unset;
@@ -62,11 +62,19 @@ screenshot`, choosing the Team from autocomplete and attaching one screenshot.
 The receipt is private. A League Admin must also be the current assignee to
 submit. Commands do not work in threads or DMs.
 
-Upload a static PNG or JPEG of at most 10 MiB. Images must be at most 8192
-pixels wide and high, at most 16,777,216 pixels total, and fit within the
-64 MiB decoded-image limit. Invalid or unreadable images leave the queue
-unchanged. A new accepted submission replaces the pending one for that
-assignment; unassigning the Team removes its pending submission from the queue.
+Upload one PNG, JPEG, GIF, WebP, TIFF, BMP, DDS, OpenEXR, Farbfeld, Radiance HDR,
+PNM, QOI, or TGA image. AVIF, HEIC, ICO, and SVG are unsupported. Lossy WebP
+files with extended headers and TIFFs with premultiplied alpha are also
+unsupported. The bot saves one still from animated or multi-page images,
+usually the first frame or page.
+
+Both the upload and the optimized PNG must fit within 10 MiB. Images must be at
+most 8192 pixels wide and high, at most 16,777,216 pixels total, and fit within
+the 64 MiB decoded-image limit. A JPEG can fit the upload limit but produce a PNG
+that exceeds it. If that happens, upload a smaller screenshot; the bot does not
+resize it. Invalid or oversized images leave the queue unchanged. A new accepted
+submission replaces the pending one for that assignment; unassigning the Team
+removes its pending submission from the queue.
 
 In the League Office, a member with the League Admin role can use `/league
 review` to list the pending queue privately. The list contains Team, assignee,
@@ -77,8 +85,9 @@ post review messages or support approval and rejection.
 
 Use a disposable server and database with a League Admin who does not have
 **Administrator**, an Administrator who lacks the League Admin role, and two
-eligible assignees. Use a persistent database file and small valid PNG and JPEG
-images, plus a corrupt or oversized attachment.
+eligible assignees. Use a persistent database file, a small BMP or lossless
+WebP, a PNG or JPEG, an animated GIF with visibly different frames, and a
+corrupt or oversized attachment.
 
 1. As the League Admin, run `/league review` with no arguments in the League
    Office. Confirm a private empty-queue reply.
@@ -92,11 +101,15 @@ images, plus a corrupt or oversized attachment.
    As the League Admin, also run `/league review` in the bot channel and an
    Office thread; confirm neither reveals the queue. Confirm the guild commands
    are absent in DMs.
-4. As the Oregon assignee, use `/scheme submit` with the PNG in the bot
-   channel. Confirm a private receipt and that `/league review` in the Office
-   shows one Oregon entry with `0/1 approvals`, without posting the screenshot
-   or receipt publicly. Replace it with the JPEG and confirm only one Oregon
-   entry remains. Restart with the same database and confirm it persists.
+4. As the Oregon assignee, use `/scheme submit` with the BMP or lossless WebP
+   in the bot channel. Confirm a private receipt. In the Office, `/league review`
+   should show one Oregon entry with `0/1 approvals`, without posting the
+   screenshot or receipt publicly. Replace it with the PNG or JPEG, then
+   restart with the same database and confirm only one Oregon entry remains.
+   In SQLite, confirm its pending row has `image_format = 'png'` and
+   `hex(substr(image_bytes, 1, 8))`
+   equals `89504E470D0A1A0A`. Submit the animated GIF and confirm the stored PNG
+   shows only the GIF's first frame.
 5. Assign additional Teams to an eligible assignee and submit a card for each
    until `/league review` spans multiple pages. Confirm every page is visible
    only to the requesting admin and that the listed members receive no pings.
