@@ -1,8 +1,307 @@
+use super::review::{
+    ActiveSchemeCard, ApprovalOutcome, ReviewPost, ReviewStatus, StoredImage, StoredImageFormat,
+};
 use super::*;
 use crate::catalog::find_team;
 use rusqlite::{Connection, ErrorCode};
 use std::{sync::Barrier, thread};
 use test_support::{assignment_rows, submission_rows};
+
+#[test]
+fn approvals_use_saved_threshold_and_deduplicate() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    let oregon = find_team("oregon").expect("Oregon");
+    league.assign(oregon, 201)?;
+    let assignment = league
+        .current_assignment_for(oregon, 201)?
+        .expect("assignment");
+    league.set_approval_threshold(2)?;
+    let UploadOutcome::Accepted {
+        submission_id: id, ..
+    } = league.accept_submission(
+        oregon,
+        assignment,
+        201,
+        301,
+        &SubmissionImage { bytes: vec![1] },
+    )?
+    else {
+        panic!("expected submission")
+    };
+    let post = ReviewPost {
+        channel_id: 120,
+        message_id: 300,
+    };
+    league.track_review_post(id, post)?;
+    league.set_approval_threshold(1)?;
+    assert_eq!(
+        league.approve_submission(id, post, 201)?,
+        ApprovalOutcome::SelfApproval
+    );
+    assert_eq!(
+        league.approve_submission(id, post, 202)?,
+        ApprovalOutcome::Recorded {
+            count: 1,
+            threshold: 2
+        }
+    );
+    assert_eq!(
+        league.approve_submission(id, post, 202)?,
+        ApprovalOutcome::Duplicate
+    );
+    assert_eq!(
+        league.active_scheme_card(oregon)?,
+        ActiveSchemeCard::NoApprovedCard
+    );
+    assert_eq!(
+        league.approve_submission(id, post, 203)?,
+        ApprovalOutcome::Approved
+    );
+    assert_eq!(
+        league.approve_submission(id, post, 204)?,
+        ApprovalOutcome::ClosedOrStale
+    );
+    let approved = league.review_entry(id)?.expect("submission");
+    assert_eq!(
+        (approved.status, approved.approval_count),
+        (ReviewStatus::Approved, 2)
+    );
+    assert!(submission_rows(&path)?[0].decision_at.is_some());
+    assert!(league.review_image(id)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn stale_approval_does_not_move_to_new_submission_or_post() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    let team = find_team("oregon").expect("Oregon");
+    league.assign(team, 201)?;
+    let assignment = league
+        .current_assignment_for(team, 201)?
+        .expect("assignment");
+    let image = SubmissionImage { bytes: vec![1] };
+    let UploadOutcome::Accepted {
+        submission_id: id, ..
+    } = league.accept_submission(team, assignment, 201, 301, &image)?
+    else {
+        panic!("expected submission")
+    };
+    let old_post = ReviewPost {
+        channel_id: 120,
+        message_id: 300,
+    };
+    let recovered_post = ReviewPost {
+        channel_id: 120,
+        message_id: 301,
+    };
+    let next_post = ReviewPost {
+        channel_id: 120,
+        message_id: 302,
+    };
+    league.track_review_post(id, old_post)?;
+    league.track_review_post(id, recovered_post)?;
+    assert_eq!(
+        league.approve_submission(id, old_post, 202)?,
+        ApprovalOutcome::ClosedOrStale
+    );
+    let UploadOutcome::Accepted {
+        submission_id: next_id,
+        ..
+    } = league.accept_submission(team, assignment, 201, 302, &image)?
+    else {
+        panic!("expected replacement")
+    };
+    league.track_review_post(next_id, next_post)?;
+    assert_eq!(
+        league.approve_submission(id, recovered_post, 202)?,
+        ApprovalOutcome::ClosedOrStale
+    );
+    assert_eq!(
+        league.approve_submission(next_id, old_post, 202)?,
+        ApprovalOutcome::ClosedOrStale
+    );
+    assert_eq!(
+        league
+            .review_entry(next_id)?
+            .expect("replacement")
+            .approval_count,
+        0
+    );
+    league.unassign(team)?;
+    assert_eq!(
+        league.approve_submission(next_id, next_post, 202)?,
+        ApprovalOutcome::ClosedOrStale
+    );
+    Ok(())
+}
+
+#[test]
+fn final_vote_rolls_back_and_competing_writers_close_once() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    let team = find_team("oregon").expect("Oregon");
+    league.assign(team, 201)?;
+    let assignment = league
+        .current_assignment_for(team, 201)?
+        .expect("assignment");
+    league.set_approval_threshold(2)?;
+    let UploadOutcome::Accepted {
+        submission_id: id, ..
+    } = league.accept_submission(
+        team,
+        assignment,
+        201,
+        301,
+        &SubmissionImage { bytes: vec![1] },
+    )?
+    else {
+        panic!("expected submission")
+    };
+    let post = ReviewPost {
+        channel_id: 120,
+        message_id: 300,
+    };
+    league.track_review_post(id, post)?;
+    assert_eq!(
+        league.approve_submission(id, post, 202)?,
+        ApprovalOutcome::Recorded {
+            count: 1,
+            threshold: 2
+        }
+    );
+    let db = Connection::open(&path)?;
+    db.execute_batch("CREATE TRIGGER reject_approval BEFORE UPDATE OF status ON scheme_submissions WHEN NEW.status = 'approved' BEGIN SELECT RAISE(ABORT, 'failed'); END;")?;
+    assert!(league.approve_submission(id, post, 203).is_err());
+    let pending = league.review_entry(id)?.expect("submission");
+    assert_eq!(
+        (pending.status, pending.approval_count),
+        (ReviewStatus::Pending, 1)
+    );
+    db.execute_batch("DROP TRIGGER reject_approval")?;
+    let mut second = League::open(&path, 100)?;
+    let barrier = Barrier::new(2);
+    let pair = thread::scope(|scope| {
+        let left = scope.spawn(|| {
+            barrier.wait();
+            league.approve_submission(id, post, 203)
+        });
+        barrier.wait();
+        let right = second.approve_submission(id, post, 204);
+        Ok::<_, rusqlite::Error>((left.join().expect("writer panicked")?, right?))
+    })?;
+    assert!(matches!(
+        pair,
+        (ApprovalOutcome::Approved, ApprovalOutcome::ClosedOrStale)
+            | (ApprovalOutcome::ClosedOrStale, ApprovalOutcome::Approved)
+    ));
+    assert_eq!(
+        league.review_entry(id)?.expect("submission").approval_count,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn active_card_survives_post_loss_and_resets_on_handoff() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    let team = find_team("oregon").expect("Oregon");
+    assert_eq!(
+        league.active_scheme_card(team)?,
+        ActiveSchemeCard::Unassigned
+    );
+    league.assign(team, 201)?;
+    let assignment = league
+        .current_assignment_for(team, 201)?
+        .expect("assignment");
+    let first_card = ActiveSchemeCard::Available(StoredImage {
+        format: StoredImageFormat::Png,
+        bytes: vec![1],
+    });
+    let second_card = ActiveSchemeCard::Available(StoredImage {
+        format: StoredImageFormat::Png,
+        bytes: vec![2],
+    });
+    let UploadOutcome::Accepted {
+        submission_id: first_id,
+        ..
+    } = league.accept_submission(
+        team,
+        assignment,
+        201,
+        301,
+        &SubmissionImage { bytes: vec![1] },
+    )?
+    else {
+        panic!("expected submission")
+    };
+    let first_post = ReviewPost {
+        channel_id: 120,
+        message_id: 300,
+    };
+    league.track_review_post(first_id, first_post)?;
+    assert_eq!(
+        league.approve_submission(first_id, first_post, 202)?,
+        ApprovalOutcome::Approved
+    );
+    let UploadOutcome::Accepted {
+        submission_id: second_id,
+        ..
+    } = league.accept_submission(
+        team,
+        assignment,
+        201,
+        302,
+        &SubmissionImage { bytes: vec![2] },
+    )?
+    else {
+        panic!("expected submission")
+    };
+    assert_eq!(league.active_scheme_card(team)?, first_card);
+    let second_post = ReviewPost {
+        channel_id: 120,
+        message_id: 301,
+    };
+    league.track_review_post(second_id, second_post)?;
+    assert_eq!(
+        league.approve_submission(second_id, second_post, 202)?,
+        ApprovalOutcome::Approved
+    );
+    Connection::open(&path)?.execute(
+        "UPDATE scheme_submissions SET decision_at = 123 WHERE submission_id IN (?1, ?2)",
+        params![first_id, second_id],
+    )?;
+    league.forget_review_post(second_id)?;
+    drop(league);
+    let mut league = League::open(&path, 100)?;
+    assert_eq!(league.active_scheme_card(team)?, second_card);
+    let rows = submission_rows(&path)?;
+    assert_eq!(
+        (rows[0].status.as_str(), rows[0].image_bytes.as_deref()),
+        ("approved", Some(&[1_u8][..]))
+    );
+    assert_eq!(
+        (rows[1].status.as_str(), rows[1].image_bytes.as_deref()),
+        ("approved", Some(&[2_u8][..]))
+    );
+    league.unassign(team)?;
+    assert_eq!(
+        league.active_scheme_card(team)?,
+        ActiveSchemeCard::Unassigned
+    );
+    league.assign(team, 201)?;
+    assert_eq!(
+        league.active_scheme_card(team)?,
+        ActiveSchemeCard::NoApprovedCard
+    );
+    Ok(())
+}
 
 #[test]
 fn approval_threshold_survives_reopen_and_rejects_invalid_writes() -> anyhow::Result<()> {
@@ -54,11 +353,18 @@ fn threshold_change_preserves_pending_progress_and_stamps_new_uploads() -> anyho
     else {
         panic!("expected Oregon's first submission");
     };
-    let db = Connection::open(&path)?;
-    db.execute(
-        "INSERT INTO submission_approvals (submission_id, admin_id) VALUES (?1, '202')",
-        [old_id],
-    )?;
+    let post = ReviewPost {
+        channel_id: 120,
+        message_id: 300,
+    };
+    league.track_review_post(old_id, post)?;
+    assert_eq!(
+        league.approve_submission(old_id, post, 202)?,
+        ApprovalOutcome::Recorded {
+            count: 1,
+            threshold: 2
+        }
+    );
     let before = league.review_entry(old_id)?.expect("queued at 2");
     assert_eq!(
         (
@@ -111,7 +417,7 @@ fn threshold_change_preserves_pending_progress_and_stamps_new_uploads() -> anyho
 
 #[test]
 fn v2_upgrade_preserves_review_state_and_legacy_media() -> anyhow::Result<()> {
-    use super::review::ReviewImageFormat;
+    use super::review::StoredImageFormat;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("league.sqlite3");
     let db = Connection::open(&path)?;
@@ -139,9 +445,16 @@ fn v2_upgrade_preserves_review_state_and_legacy_media() -> anyhow::Result<()> {
         (0, 2, None)
     );
     let image = league.review_image(original[0].id)?.expect("image");
-    assert_eq!(image.format, ReviewImageFormat::Jpeg);
+    assert_eq!(image.format, StoredImageFormat::Jpeg);
     assert_eq!(image.bytes.as_slice(), jpeg);
     assert!(league.review_image(original[1].id)?.is_none());
+    assert_eq!(
+        league.active_scheme_card(find_team("oregon").expect("Oregon"))?,
+        ActiveSchemeCard::Available(StoredImage {
+            format: StoredImageFormat::Jpeg,
+            bytes: jpeg.to_vec()
+        })
+    );
     Ok(())
 }
 
@@ -156,6 +469,7 @@ fn review_delivery_records_tracking_progress_and_problems() -> anyhow::Result<()
     let assignment = league
         .current_assignment_for(team, 201)?
         .expect("assignment");
+    league.set_approval_threshold(2)?;
     league.accept_submission(
         team,
         assignment,
@@ -165,10 +479,6 @@ fn review_delivery_records_tracking_progress_and_problems() -> anyhow::Result<()
     )?;
     let id = submission_rows(&path)?[0].id;
     let db = Connection::open(&path)?;
-    db.execute(
-        "INSERT INTO submission_approvals (submission_id, admin_id) VALUES (?1, '202')",
-        [id],
-    )?;
     let post = ReviewPost {
         channel_id: 120,
         message_id: 300,
@@ -180,6 +490,13 @@ fn review_delivery_records_tracking_progress_and_problems() -> anyhow::Result<()
     );
     league.record_review_problem(id, ReviewProblem::CreateFailed)?;
     league.track_review_post(id, post)?;
+    assert_eq!(
+        league.approve_submission(id, post, 202)?,
+        ApprovalOutcome::Recorded {
+            count: 1,
+            threshold: 2
+        }
+    );
     league.record_review_problem(id, ReviewProblem::EditUnconfirmed)?;
     let entry = league.review_entry(id)?.expect("entry");
     assert_eq!(entry.approval_count, 1);

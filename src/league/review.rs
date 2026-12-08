@@ -1,4 +1,4 @@
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
 use super::League;
 use crate::catalog::Team;
@@ -54,15 +54,43 @@ pub(crate) struct ReviewPost {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReviewImageFormat {
+pub(crate) enum StoredImageFormat {
     Png,
     Jpeg,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct ReviewImage {
-    pub format: ReviewImageFormat,
+pub(crate) struct StoredImage {
+    pub format: StoredImageFormat,
     pub bytes: Vec<u8>,
+}
+
+// These APIs are consumed by the Discord approval and lookup handlers in the next tasks.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "approval handler is added in a later task")
+)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ApprovalOutcome {
+    ClosedOrStale,
+    SelfApproval,
+    Duplicate,
+    Recorded { count: i64, threshold: i64 },
+    Approved,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "active card lookup handler is added in a later task"
+    )
+)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ActiveSchemeCard {
+    Unassigned,
+    NoApprovedCard,
+    Available(StoredImage),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -121,7 +149,116 @@ fn problem(value: &str, index: usize) -> rusqlite::Result<ReviewProblem> {
     }
 }
 
+fn stored_image(row: &Row<'_>) -> rusqlite::Result<StoredImage> {
+    let format = match row.get::<_, String>(0)?.as_str() {
+        "png" => StoredImageFormat::Png,
+        "jpeg" => StoredImageFormat::Jpeg,
+        _ => return Err(invalid(0, "invalid image format")),
+    };
+    Ok(StoredImage {
+        format,
+        bytes: row.get(1)?,
+    })
+}
+
 impl League {
+    /// Record a vote for the current tracked post. Caller must authorize the reviewer.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "approval handler is added in a later task")
+    )]
+    pub(crate) fn approve_submission(
+        &mut self,
+        submission_id: i64,
+        post: ReviewPost,
+        reviewer_id: u64,
+    ) -> rusqlite::Result<ApprovalOutcome> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let submission: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT a.member_id, s.approval_threshold FROM scheme_submissions s
+             JOIN team_assignments a ON a.assignment_id = s.assignment_id
+             JOIN review_delivery d ON d.submission_id = s.submission_id
+             WHERE s.submission_id = ?1 AND s.status = 'pending' AND a.ended_at IS NULL
+               AND d.channel_id = ?2 AND d.message_id = ?3",
+                params![
+                    submission_id,
+                    post.channel_id.to_string(),
+                    post.message_id.to_string()
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((member_id, threshold)) = submission else {
+            return Ok(ApprovalOutcome::ClosedOrStale);
+        };
+        let reviewer_id = reviewer_id.to_string();
+        if member_id == reviewer_id {
+            return Ok(ApprovalOutcome::SelfApproval);
+        }
+        let inserted = tx.execute(
+            "INSERT INTO submission_approvals (submission_id, admin_id) VALUES (?1, ?2)
+             ON CONFLICT(submission_id, admin_id) DO NOTHING",
+            params![submission_id, reviewer_id],
+        )?;
+        if inserted == 0 {
+            return Ok(ApprovalOutcome::Duplicate);
+        }
+        let count: i64 = tx.query_row(
+            "SELECT count(*) FROM submission_approvals WHERE submission_id = ?1",
+            [submission_id],
+            |row| row.get(0),
+        )?;
+        let outcome = if count >= threshold {
+            let updated = tx.execute(
+                "UPDATE scheme_submissions SET status = 'approved', decision_at = unixepoch()
+                 WHERE submission_id = ?1 AND status = 'pending'",
+                [submission_id],
+            )?;
+            if updated != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            ApprovalOutcome::Approved
+        } else {
+            ApprovalOutcome::Recorded { count, threshold }
+        };
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// Resolve the latest approved image for the current assignment, if any.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "active card lookup handler is added in a later task"
+        )
+    )]
+    pub(crate) fn active_scheme_card(&self, team: &Team) -> rusqlite::Result<ActiveSchemeCard> {
+        self.connection
+            .query_row(
+                "SELECT s.image_format, s.image_bytes FROM team_assignments a
+             LEFT JOIN scheme_submissions s ON s.submission_id = (
+                 SELECT submission_id FROM scheme_submissions
+                 WHERE assignment_id = a.assignment_id AND status = 'approved'
+                 ORDER BY submission_id DESC LIMIT 1
+             )
+             WHERE a.team_key = ?1 AND a.ended_at IS NULL",
+                [team.key],
+                |row| {
+                    if row.get::<_, Option<String>>(0)?.is_none() {
+                        Ok(ActiveSchemeCard::NoApprovedCard)
+                    } else {
+                        Ok(ActiveSchemeCard::Available(stored_image(row)?))
+                    }
+                },
+            )
+            .optional()
+            .map(|card| card.unwrap_or(ActiveSchemeCard::Unassigned))
+    }
+
     pub(crate) fn review_entry(&self, id: i64) -> rusqlite::Result<Option<ReviewEntry>> {
         self.connection.query_row(
             "SELECT s.submission_id, a.team_key, a.member_id, s.approval_threshold,
@@ -178,24 +315,14 @@ impl League {
             .collect()
     }
 
-    pub(crate) fn review_image(&self, id: i64) -> rusqlite::Result<Option<ReviewImage>> {
+    pub(crate) fn review_image(&self, id: i64) -> rusqlite::Result<Option<StoredImage>> {
         self.connection
             .query_row(
                 "SELECT s.image_format, s.image_bytes FROM scheme_submissions s
              JOIN team_assignments a ON a.assignment_id = s.assignment_id
              WHERE s.submission_id = ?1 AND s.status = 'pending' AND a.ended_at IS NULL",
                 [id],
-                |row| {
-                    let format = match row.get::<_, String>(0)?.as_str() {
-                        "png" => ReviewImageFormat::Png,
-                        "jpeg" => ReviewImageFormat::Jpeg,
-                        _ => return Err(invalid(0, "invalid image format")),
-                    };
-                    Ok(ReviewImage {
-                        format,
-                        bytes: row.get(1)?,
-                    })
-                },
+                stored_image,
             )
             .optional()
     }

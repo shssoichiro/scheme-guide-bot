@@ -70,9 +70,9 @@ async fn image_patch_rate_limit_returns_unavailable_without_retry() -> anyhow::R
             },
             ReviewEdit {
                 content: "preview".into(),
-                image: Some(ReviewImage {
+                image: Some(StoredImage {
                     bytes: vec![1, 2, 3],
-                    format: ReviewImageFormat::Png,
+                    format: StoredImageFormat::Png,
                 }),
             },
         ),

@@ -20,13 +20,13 @@ use crate::{
     catalog::{Team, find_team},
     league::{
         League,
-        review::{ReviewImage, ReviewImageFormat, ReviewPost, ReviewProblem, ReviewStatus},
+        review::{ReviewPost, ReviewProblem, ReviewStatus, StoredImage, StoredImageFormat},
     },
 };
 
 pub(super) struct ReviewEdit {
     pub(super) content: String,
-    pub(super) image: Option<ReviewImage>,
+    pub(super) image: Option<StoredImage>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,8 +77,8 @@ fn review_edit_message(change: ReviewEdit) -> EditMessage {
     match change.image {
         Some(image) => {
             let name = match image.format {
-                ReviewImageFormat::Png => "scheme-card.png",
-                ReviewImageFormat::Jpeg => "scheme-card.jpg",
+                StoredImageFormat::Png => "scheme-card.png",
+                StoredImageFormat::Jpeg => "scheme-card.jpg",
             };
             message.new_attachment(CreateAttachment::bytes(image.bytes, name))
         }
