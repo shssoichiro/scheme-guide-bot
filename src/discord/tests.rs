@@ -4,7 +4,7 @@ use super::submission::*;
 use super::*;
 use crate::league::review::{StoredImage, StoredImageFormat};
 use crate::league::test_support::{assignment_rows, submission_rows};
-use crate::league::{SubmissionImage, UploadOutcome};
+use crate::league::{LastSubmissionDateRow, SubmissionImage, UploadOutcome};
 use serde_json::json;
 use serenity::all::{
     ChannelId, ChannelType, GuildChannel, GuildId, Member, PartialGuild, PermissionOverwrite,
@@ -506,7 +506,7 @@ fn guild_command_exposes_assignment_and_pending_review() -> anyhow::Result<()> {
     let options = command["options"]
         .as_array()
         .expect("league has subcommands");
-    assert_eq!(options.len(), 4);
+    assert_eq!(options.len(), 5);
     for (option, command, count) in [(&options[0], "assign", 2), (&options[1], "unassign", 1)] {
         assert_eq!(option["name"], command);
         assert_eq!(option["type"], 1);
@@ -592,7 +592,164 @@ fn guild_command_exposes_assignment_and_pending_review() -> anyhow::Result<()> {
     ] {
         assert!(staff_action(&approvals_data(invalid)?).is_none());
     }
+
+    let report = &options[4];
+    assert_eq!(report["name"], "report");
+    assert_eq!(report["type"], 1);
+    assert!(report["options"].is_null() || report["options"].as_array().is_some_and(Vec::is_empty));
+    let report_data: CommandData = serde_json::from_value(json!({
+        "id": "1", "name": "league", "type": 1,
+        "options": [{"name": "report", "type": 1, "options": []}]
+    }))?;
+    assert!(matches!(
+        staff_action(&report_data),
+        Some(StaffAction::Report)
+    ));
+    let report_with_team: CommandData = serde_json::from_value(json!({
+        "id": "1", "name": "league", "type": 1,
+        "options": [{"name": "report", "type": 1, "options": [
+            {"name": "team", "type": 3, "value": "oregon"}
+        ]}]
+    }))?;
+    assert!(staff_action(&report_with_team).is_none());
     Ok(())
+}
+
+#[tokio::test]
+async fn report_reads_persisted_rows_only_for_league_admins_in_the_office() -> anyhow::Result<()> {
+    let ids = ids();
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, ids.guild_id.get())?;
+    let oregon = find_team("oregon").expect("Oregon");
+    league.assign(oregon, 201)?;
+    league.assign(find_team("texas").expect("Texas"), 201)?;
+    let oregon_assignment = league
+        .current_assignment_for(oregon, 201)?
+        .expect("Oregon assignment");
+    let fixtures = rusqlite::Connection::open(&path)?;
+    fixtures.execute(
+        "INSERT INTO scheme_submissions
+         (assignment_id, upload_interaction_id, submitted_at, approval_threshold,
+          status, image_format, image_bytes)
+         VALUES (?1, '301', unixepoch('2026-05-06T00:00:00Z'), 1, 'pending', 'png', X'01')",
+        [oregon_assignment],
+    )?;
+    let assignments = assignment_rows(&path)?;
+    let submissions = submission_rows(&path)?;
+    let store = Arc::new(Mutex::new(league));
+    let fake = review::tests::Fake::default();
+    let gate = tokio::sync::Mutex::new(());
+    let delivery = ReviewDelivery {
+        league: &store,
+        gate: &gate,
+        transport: &fake,
+        office_id: ids.office_channel_id,
+    };
+    let roles = [ids.admin_role_id];
+    let other_roles = [RoleId::new(131)];
+    let staff = StaffContext {
+        guild_id: Some(ids.guild_id),
+        channel_id: ids.office_channel_id,
+        channel: Some((ids.office_channel_id, ChannelType::Text)),
+        role_ids: Some(&roles),
+    };
+    let run_report = |ctx| {
+        execute_staff(&ids, ctx, StaffAction::Report, &delivery, |_, _| async {
+            panic!("report must not look up members")
+        })
+    };
+    assert_eq!(
+        run_report(staff).await?,
+        StaffReply::Report(vec![
+            "Last Submission Dates (UTC)\n\
+             - Oregon — <@201> (`201`) — 2026-05-06\n\
+             - Texas — <@201> (`201`) — No qualifying submission"
+                .to_owned()
+        ])
+    );
+    assert_eq!(assignment_rows(&path)?, assignments);
+    assert_eq!(submission_rows(&path)?, submissions);
+
+    fixtures.execute(
+        "UPDATE team_assignments SET member_id = '0' WHERE assignment_id = ?1",
+        [oregon_assignment],
+    )?;
+    assert!(run_report(staff).await.is_err());
+    for ctx in [
+        StaffContext {
+            role_ids: Some(&other_roles),
+            ..staff
+        },
+        StaffContext {
+            guild_id: Some(GuildId::new(101)),
+            ..staff
+        },
+        StaffContext {
+            channel_id: ids.bot_channel_id,
+            channel: Some((ids.bot_channel_id, ChannelType::Text)),
+            ..staff
+        },
+        StaffContext {
+            channel: Some((ids.office_channel_id, ChannelType::PublicThread)),
+            ..staff
+        },
+        StaffContext {
+            guild_id: None,
+            ..staff
+        },
+        StaffContext {
+            role_ids: None,
+            ..staff
+        },
+        StaffContext {
+            channel: None,
+            ..staff
+        },
+        StaffContext {
+            channel: Some((ChannelId::new(121), ChannelType::Text)),
+            ..staff
+        },
+    ] {
+        assert_eq!(run_report(ctx).await?, StaffReply::Denied);
+    }
+    assert_eq!(*fake.verify_calls.lock().unwrap(), 0);
+    assert_eq!(*fake.creates.lock().unwrap(), 0);
+    assert_eq!(*fake.edit_calls.lock().unwrap(), 0);
+    assert!(fake.dms.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn report_pages_are_complete_and_fit_discord() {
+    let member_ids = 10_000_000_000_000_000_000_u64..10_000_000_000_000_000_138;
+    let rows = member_ids
+        .clone()
+        .map(|member_id| LastSubmissionDateRow {
+            team_key: "middle-tennessee-state".into(),
+            member_id,
+            last_submission_date: None,
+        })
+        .collect::<Vec<_>>();
+    let expected = member_ids
+        .map(|id| format!("- Middle Tennessee — <@{id}> (`{id}`) — No qualifying submission"))
+        .collect::<Vec<_>>();
+    let pages = report_pages(&rows);
+    let rendered = pages
+        .iter()
+        .flat_map(|page| page.lines().filter(|line| line.starts_with("- ")))
+        .collect::<Vec<_>>();
+    assert_eq!(report_pages(&[]), ["No Assigned Teams."]);
+    assert!(pages.len() > 1);
+    assert_eq!(rendered, expected);
+    for (index, page) in pages.iter().enumerate() {
+        assert!(page.len() <= 2_000);
+        assert!(page.starts_with(&format!(
+            "Last Submission Dates (UTC) ({}/{})\n",
+            index + 1,
+            pages.len()
+        )));
+    }
 }
 
 #[tokio::test]

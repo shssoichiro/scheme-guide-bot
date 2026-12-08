@@ -1,6 +1,6 @@
 use rusqlite::{OptionalExtension, Row, TransactionBehavior, params};
 
-use super::League;
+use super::{League, invalid, snowflake};
 use crate::catalog::Team;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,25 +99,6 @@ pub(crate) struct ReviewEntry {
     pub post: Option<ReviewPost>,
     pub rendered_status: Option<ReviewStatus>,
     pub problem: Option<ReviewProblem>,
-}
-
-fn invalid(index: usize, message: &'static str) -> rusqlite::Error {
-    rusqlite::Error::FromSqlConversionFailure(
-        index,
-        rusqlite::types::Type::Text,
-        Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            message,
-        )),
-    )
-}
-
-fn snowflake(value: &str, index: usize) -> rusqlite::Result<u64> {
-    value
-        .parse::<u64>()
-        .ok()
-        .filter(|id| *id != 0)
-        .ok_or_else(|| invalid(index, "invalid Discord ID"))
 }
 
 fn status(value: &str, index: usize) -> rusqlite::Result<ReviewStatus> {

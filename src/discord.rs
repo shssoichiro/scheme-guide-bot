@@ -24,7 +24,7 @@ use serenity::async_trait;
 use crate::{
     catalog::{Team, autocomplete, find_team},
     league::{
-        AssignOutcome, League, UnassignOutcome,
+        AssignOutcome, LastSubmissionDateRow, League, UnassignOutcome,
         review::{ReviewEntry, ReviewProblem, ReviewStatus},
     },
 };
@@ -218,6 +218,7 @@ enum StaffAction<'a> {
     Review {
         team_key: Option<&'a str>,
     },
+    Report,
     Assign {
         team_key: &'a str,
         member_id: UserId,
@@ -238,6 +239,7 @@ enum StaffReply {
     ApprovalThreshold(i64),
     InvalidApprovalThreshold,
     Review(Vec<String>),
+    Report(Vec<String>),
     Denied,
     UnknownTeam,
     NotCurrentHuman,
@@ -302,6 +304,10 @@ where
     if !permits_staff(ids, ctx) {
         return Ok(StaffReply::Denied);
     }
+    if let StaffAction::Report = action {
+        let rows = reviews.db(|league| league.last_submission_dates()).await?;
+        return Ok(StaffReply::Report(report_pages(&rows)));
+    }
     if let StaffAction::Approvals { count } = action {
         let count = match count {
             None => reviews.db(|league| league.approval_threshold()).await?,
@@ -348,7 +354,7 @@ where
     }
     let team_key = match action {
         StaffAction::Assign { team_key, .. } | StaffAction::Unassign { team_key } => team_key,
-        StaffAction::Approvals { .. } | StaffAction::Review { .. } => {
+        StaffAction::Approvals { .. } | StaffAction::Review { .. } | StaffAction::Report => {
             unreachable!("non-assignment command returned above")
         }
     };
@@ -435,6 +441,11 @@ pub(crate) fn league_command() -> CreateCommand {
                 .min_int_value(1),
             ),
         )
+        .add_option(CreateCommandOption::new(
+            CommandOptionType::SubCommand,
+            "report",
+            "Show Last Submission Dates for Assigned Teams",
+        ))
 }
 
 fn league_options(data: &CommandData) -> Option<(&str, &[CommandDataOption])> {
@@ -443,7 +454,7 @@ fn league_options(data: &CommandData) -> Option<(&str, &[CommandDataOption])> {
     };
     match (&*subcommand.name, &subcommand.value) {
         (
-            name @ ("assign" | "unassign" | "review" | "approvals"),
+            name @ ("assign" | "unassign" | "review" | "approvals" | "report"),
             CommandDataOptionValue::SubCommand(options),
         ) => Some((name, options)),
         _ => None,
@@ -452,6 +463,9 @@ fn league_options(data: &CommandData) -> Option<(&str, &[CommandDataOption])> {
 
 fn staff_action(data: &CommandData) -> Option<StaffAction<'_>> {
     let (subcommand, options) = league_options(data)?;
+    if subcommand == "report" {
+        return options.is_empty().then_some(StaffAction::Report);
+    }
     if subcommand == "approvals" {
         return match options {
             [] => Some(StaffAction::Approvals { count: None }),
@@ -502,69 +516,13 @@ fn staff_action(data: &CommandData) -> Option<StaffAction<'_>> {
     }
 }
 
-fn review_pages(pending: &[ReviewEntry], office_id: ChannelId) -> Vec<String> {
-    if pending.is_empty() {
-        return vec!["No pending Scheme Submissions or Review Post delivery problems.".into()];
-    }
+fn paginate_staff_rows(heading: &str, rows: impl ExactSizeIterator<Item = String>) -> Vec<String> {
     // Reserve enough space for the largest possible page number and total.
-    let heading_limit = format!(
-        "Pending Scheme Submissions ({}/{})\n",
-        pending.len(),
-        pending.len()
-    )
-    .len();
+    let row_count = rows.len();
+    let heading_limit = format!("{heading} ({row_count}/{row_count})\n").len();
     let mut pages = Vec::new();
     let mut body = String::new();
-    for submission in pending {
-        let team = find_team(&submission.team_key).map_or("Unknown Team", |team| team.name);
-        let mut row = match submission.status {
-            ReviewStatus::Pending => format!(
-                "- {} — <@{}> — <t:{}:f> — {}/{} approvals",
-                team,
-                submission.member_id,
-                submission.submitted_at,
-                submission.approval_count,
-                submission.approval_threshold
-            ),
-            status => {
-                let outcome = match status {
-                    ReviewStatus::Approved => "Approved",
-                    ReviewStatus::Rejected => "Rejected",
-                    ReviewStatus::Superseded => "Superseded",
-                    ReviewStatus::AssignmentEnded => "Assignment ended",
-                    ReviewStatus::Pending => unreachable!(),
-                };
-                format!(
-                    "- {team} — {outcome} (submission #{})",
-                    submission.submission_id
-                )
-            }
-        };
-        let label = match submission.problem {
-            Some(ReviewProblem::OfficeUnverified) => Some("Office unverified"),
-            Some(ReviewProblem::CreateFailed) => Some("Create failed"),
-            Some(ReviewProblem::StorageFailed) => Some("Storage failed"),
-            Some(ReviewProblem::EditUnconfirmed) => Some("Edit unconfirmed"),
-            Some(ReviewProblem::EditFailed) => Some("Edit failed"),
-            Some(ReviewProblem::OldOfficeCleanupFailed) => Some("Old Office cleanup failed"),
-            None if submission.status != ReviewStatus::Pending => Some("Cleanup needed"),
-            None if submission
-                .post
-                .is_some_and(|post| post.channel_id != office_id.get()) =>
-            {
-                Some("Office changed")
-            }
-            None if submission.post.is_none()
-                || submission.rendered_status != Some(ReviewStatus::Pending) =>
-            {
-                Some("Post needed")
-            }
-            None => None,
-        };
-        if let Some(label) = label {
-            row.push_str(" — ");
-            row.push_str(label);
-        }
+    for row in rows {
         if !body.is_empty() && heading_limit + body.len() + 1 + row.len() > 2_000 {
             pages.push(std::mem::take(&mut body));
         }
@@ -580,12 +538,93 @@ fn review_pages(pending: &[ReviewEntry], office_id: ChannelId) -> Vec<String> {
         .enumerate()
         .map(|(index, body)| {
             if count == 1 {
-                format!("Pending Scheme Submissions\n{body}")
+                format!("{heading}\n{body}")
             } else {
-                format!("Pending Scheme Submissions ({}/{count})\n{body}", index + 1)
+                format!("{heading} ({}/{count})\n{body}", index + 1)
             }
         })
         .collect()
+}
+
+const REPORT_HEADING: &str = "Last Submission Dates (UTC)";
+
+fn report_pages(rows: &[LastSubmissionDateRow]) -> Vec<String> {
+    if rows.is_empty() {
+        return vec!["No Assigned Teams.".into()];
+    }
+    paginate_staff_rows(
+        REPORT_HEADING,
+        rows.iter().map(|row| {
+            let team = find_team(&row.team_key).map_or("Unknown Team", |team| team.name);
+            let member = row.member_id;
+            let date = row
+                .last_submission_date
+                .as_deref()
+                .unwrap_or("No qualifying submission");
+            format!("- {team} — <@{member}> (`{member}`) — {date}")
+        }),
+    )
+}
+
+fn review_pages(pending: &[ReviewEntry], office_id: ChannelId) -> Vec<String> {
+    if pending.is_empty() {
+        return vec!["No pending Scheme Submissions or Review Post delivery problems.".into()];
+    }
+    paginate_staff_rows(
+        "Pending Scheme Submissions",
+        pending.iter().map(|submission| {
+            let team = find_team(&submission.team_key).map_or("Unknown Team", |team| team.name);
+            let mut row = match submission.status {
+                ReviewStatus::Pending => format!(
+                    "- {} — <@{}> — <t:{}:f> — {}/{} approvals",
+                    team,
+                    submission.member_id,
+                    submission.submitted_at,
+                    submission.approval_count,
+                    submission.approval_threshold
+                ),
+                status => {
+                    let outcome = match status {
+                        ReviewStatus::Approved => "Approved",
+                        ReviewStatus::Rejected => "Rejected",
+                        ReviewStatus::Superseded => "Superseded",
+                        ReviewStatus::AssignmentEnded => "Assignment ended",
+                        ReviewStatus::Pending => unreachable!(),
+                    };
+                    format!(
+                        "- {team} — {outcome} (submission #{})",
+                        submission.submission_id
+                    )
+                }
+            };
+            let label = match submission.problem {
+                Some(ReviewProblem::OfficeUnverified) => Some("Office unverified"),
+                Some(ReviewProblem::CreateFailed) => Some("Create failed"),
+                Some(ReviewProblem::StorageFailed) => Some("Storage failed"),
+                Some(ReviewProblem::EditUnconfirmed) => Some("Edit unconfirmed"),
+                Some(ReviewProblem::EditFailed) => Some("Edit failed"),
+                Some(ReviewProblem::OldOfficeCleanupFailed) => Some("Old Office cleanup failed"),
+                None if submission.status != ReviewStatus::Pending => Some("Cleanup needed"),
+                None if submission
+                    .post
+                    .is_some_and(|post| post.channel_id != office_id.get()) =>
+                {
+                    Some("Office changed")
+                }
+                None if submission.post.is_none()
+                    || submission.rendered_status != Some(ReviewStatus::Pending) =>
+                {
+                    Some("Post needed")
+                }
+                None => None,
+            };
+            if let Some(label) = label {
+                row.push_str(" — ");
+                row.push_str(label);
+            }
+            row
+        }),
+    )
 }
 
 async fn member_status(http: &Http, guild_id: GuildId, user_id: UserId) -> MemberStatus {
@@ -609,6 +648,7 @@ impl StaffReply {
             Self::ApprovalThreshold(count) => return format!("Approval Threshold: {count}."),
             Self::InvalidApprovalThreshold => "Approval Threshold must be a positive whole number.",
             Self::Review(_) => "Pending Scheme Submissions",
+            Self::Report(_) => REPORT_HEADING,
             Self::Denied => "Only League Admins can use this command in the League Office.",
             Self::UnknownTeam => "Unknown Team. Choose a Team from autocomplete.",
             Self::NotCurrentHuman => "Choose a current human member of this server.",
@@ -776,7 +816,7 @@ impl Handler {
         })
         .await;
         let pages = match reply {
-            Ok(StaffReply::Review(pages)) => pages,
+            Ok(StaffReply::Review(pages) | StaffReply::Report(pages)) => pages,
             Ok(reply) => {
                 if reply == StaffReply::MemberLookupUnavailable {
                     tracing::warn!("Discord member lookup unavailable");
@@ -793,6 +833,7 @@ impl Handler {
                         StaffAction::Review { .. } => {
                             "Couldn't list pending Scheme Submissions. Try again."
                         }
+                        StaffAction::Report => "Couldn't load Last Submission Dates. Try again.",
                         StaffAction::Assign { .. } | StaffAction::Unassign { .. } => {
                             "Couldn't save the Team Assignment change. Try again."
                         }

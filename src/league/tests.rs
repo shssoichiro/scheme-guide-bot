@@ -9,6 +9,109 @@ use std::{sync::Barrier, thread};
 use test_support::{assignment_rows, submission_rows};
 
 #[test]
+fn last_submission_dates_does_not_rescan_history_for_each_assignment() -> anyhow::Result<()> {
+    let league = League::open(Path::new(":memory:"), 100)?;
+    league.connection.execute_batch(
+        "WITH RECURSIVE sequence(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM sequence WHERE n < 64)
+         INSERT INTO team_assignments (assignment_id, team_key, member_id)
+         SELECT n, 'team-' || n, '201' FROM sequence;
+
+         WITH RECURSIVE sequence(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM sequence WHERE n < 2048)
+         INSERT INTO scheme_submissions
+           (assignment_id, upload_interaction_id, approval_threshold,
+            status, decision_at, image_format, image_bytes)
+         SELECT (n - 1) % 64 + 1, CAST(n AS TEXT), 1, 'approved', unixepoch(), 'png', X'01'
+         FROM sequence;
+         ANALYZE;",
+    )?;
+
+    let mut statement = league.connection.prepare(LAST_SUBMISSION_DATES_SQL)?;
+    let mut rows = statement.query([])?;
+    let mut count = 0;
+    while rows.next()?.is_some() {
+        count += 1;
+    }
+    drop(rows);
+    assert_eq!(count, 64);
+    let scan_steps = statement.get_status(rusqlite::StatementStatus::FullscanStep);
+    assert!(
+        scan_steps < 2 * (2_048 + 64),
+        "expected one pass over history, got {scan_steps} full-scan steps"
+    );
+    Ok(())
+}
+
+#[test]
+fn last_submission_dates_follow_current_assignment_and_upload_status() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("league.sqlite3");
+    let mut league = League::open(&path, 100)?;
+    let oregon = find_team("oregon").expect("Oregon");
+    let texas = find_team("texas").expect("Texas");
+    league.assign(texas, 201)?;
+    league.assign(oregon, 201)?;
+    let original_assignment_id = league
+        .current_assignment_for(oregon, 201)?
+        .expect("Oregon assignment");
+
+    let fixtures = Connection::open(&path)?;
+    fixtures.execute(
+        "UPDATE team_assignments SET started_at = unixepoch('2026-04-30T00:00:00Z')",
+        [],
+    )?;
+    fixtures.execute(
+        "INSERT INTO scheme_submissions
+         (assignment_id, upload_interaction_id, submitted_at, approval_threshold,
+          status, decision_at, image_format, image_bytes)
+         VALUES
+         (?1, '301', unixepoch('2026-05-01T23:59:59Z'), 1,
+          'approved', unixepoch('2026-05-02T00:00:00Z'), 'png', X'01'),
+         (?1, '302', unixepoch('2026-05-05T23:59:59Z'), 1,
+          'superseded', unixepoch('2026-05-06T00:00:00Z'), NULL, NULL),
+         (?1, '303', unixepoch('2026-05-06T00:00:00Z'), 1, 'pending', NULL, 'png', X'01'),
+         (?1, '304', unixepoch('2026-04-30T12:00:00Z'), 1,
+          'approved', unixepoch('2026-05-04T00:00:00Z'), 'png', X'01')",
+        [original_assignment_id],
+    )?;
+    drop(league);
+    let mut league = League::open(&path, 100)?;
+    let row = |key: &str, date: Option<&str>| LastSubmissionDateRow {
+        team_key: key.to_owned(),
+        member_id: 201,
+        last_submission_date: date.map(str::to_owned),
+    };
+    assert_eq!(
+        league.last_submission_dates()?,
+        [row("oregon", Some("2026-05-06")), row("texas", None)]
+    );
+
+    fixtures.execute(
+        "UPDATE scheme_submissions
+         SET status = 'rejected', decision_at = unixepoch('2026-05-07T00:00:00Z'),
+             image_format = NULL, image_bytes = NULL
+         WHERE upload_interaction_id = '303'",
+        [],
+    )?;
+    assert_eq!(
+        league.last_submission_dates()?,
+        [row("oregon", Some("2026-05-01")), row("texas", None)]
+    );
+
+    league.unassign(oregon)?;
+    assert_eq!(league.last_submission_dates()?, [row("texas", None)]);
+    league.assign(oregon, 201)?;
+    let new_assignment_id = league
+        .current_assignment_for(oregon, 201)?
+        .expect("new assignment");
+    assert_ne!(new_assignment_id, original_assignment_id);
+    assert_eq!(
+        league.last_submission_dates()?,
+        [row("oregon", None), row("texas", None)]
+    );
+    Ok(())
+}
+
+#[test]
 fn rejection_discards_only_the_pending_screenshot() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("league.sqlite3");

@@ -13,8 +13,29 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::catalog::Team;
 
+// Aggregate once so SQLite doesn't scan submission history for every current assignment.
+const LAST_SUBMISSION_DATES_SQL: &str = "
+    WITH qualifying_uploads AS (
+        SELECT assignment_id, MAX(submitted_at) AS latest_upload
+        FROM scheme_submissions
+        WHERE status IN ('pending', 'approved')
+        GROUP BY assignment_id
+    )
+    SELECT a.team_key, a.member_id, date(u.latest_upload, 'unixepoch')
+    FROM team_assignments a
+    LEFT JOIN qualifying_uploads u ON u.assignment_id = a.assignment_id
+    WHERE a.ended_at IS NULL
+    ORDER BY a.team_key";
+
 pub(crate) struct League {
     connection: Connection,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LastSubmissionDateRow {
+    pub team_key: String,
+    pub member_id: u64,
+    pub last_submission_date: Option<String>,
 }
 
 /// Optimized PNG pixels encoded for storage as a new Scheme Card.
@@ -43,6 +64,25 @@ pub(crate) enum AssignOutcome {
 pub(crate) enum UnassignOutcome {
     Unassigned { closed_submission_id: Option<i64> },
     AlreadyUnassigned,
+}
+
+fn invalid(index: usize, message: &'static str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            message,
+        )),
+    )
+}
+
+fn snowflake(value: &str, index: usize) -> rusqlite::Result<u64> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|id| *id != 0)
+        .ok_or_else(|| invalid(index, "invalid Discord ID"))
 }
 
 impl League {
@@ -184,6 +224,20 @@ impl League {
         member_id: u64,
     ) -> rusqlite::Result<Option<i64>> {
         self.connection.query_row("SELECT assignment_id FROM team_assignments WHERE team_key = ?1 AND member_id = ?2 AND ended_at IS NULL", params![team.key, member_id.to_string()], |row| row.get(0)).optional()
+    }
+
+    /// List each current assignment and its latest qualifying upload date in UTC.
+    pub(crate) fn last_submission_dates(&self) -> rusqlite::Result<Vec<LastSubmissionDateRow>> {
+        let mut statement = self.connection.prepare(LAST_SUBMISSION_DATES_SQL)?;
+        statement
+            .query_map([], |row| {
+                Ok(LastSubmissionDateRow {
+                    team_key: row.get(0)?,
+                    member_id: snowflake(&row.get::<_, String>(1)?, 1)?,
+                    last_submission_date: row.get(2)?,
+                })
+            })?
+            .collect()
     }
 
     pub(crate) fn has_upload(&self, upload_id: u64) -> rusqlite::Result<bool> {

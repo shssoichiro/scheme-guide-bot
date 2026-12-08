@@ -58,6 +58,12 @@ A member may hold several Teams. Repeating the same assignment leaves it
 unchanged. To hand off an assigned Team, unassign it first. If a member leaves
 the server, their Team Assignments stay in place until a League Admin ends them.
 
+In the League Office, use `/league report` as a League Admin to see each
+Assigned Team, its assignee, and the latest pending or approved upload date in
+UTC. If the current assignment has no qualifying upload, the report shows
+`No qualifying submission`. A handoff resets the date, even when you reassign
+the same member. Longer reports span multiple private replies.
+
 ## Submit, review, and view Scheme Cards
 
 In the bot channel, the Team's current assignee uses `/scheme submit team
@@ -207,6 +213,16 @@ enabling the bot in the League server.
     lookup and the post reflect the decision. Use the automated failure case to
     exercise a failed post edit, then verify Team recovery cleans up or confirms
     a missing closed post without recreating it or retrying the DM.
+11. With an upload saved for one Assigned Team and none for another, run
+    `/league report` without options in the League Office as a League Admin.
+    Check the UTC upload date and `No qualifying submission`. End the assignment
+    with the upload and confirm the Team disappears from the report. Reassign
+    the same member and confirm the Team returns without a date. On a fresh
+    test database, assign every Team in the catalog to a test member without
+    uploading any cards. Verify that all seven report pages arrive, each Team
+    appears once, only the requester sees the replies, and no one is pinged.
+    Check that the command shows no report in the bot channel, in an Office
+    thread, or for a Discord Administrator without the League Admin role.
 
 Back up the database before upgrading: older binaries refuse schema v3. Staff
 can recover earlier pending uploads on demand; startup does not repost history.
